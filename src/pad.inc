@@ -22,17 +22,26 @@ static const char* PadName(uint32_t b, int fam) {                     // \1 .. \
 // up = negative) +0x248 +0x24c left, +0x250 +0x25c right, worked out again as floats at +0x3e8.. and +0x408..; 16 button bytes at +0x278, how long each has been held / let go at +0x368 and one update earlier at +0x3a8.
 static const uint32_t kPadBit[16] = { PB_BACK, PB_START, PB_UP, PB_DOWN, PB_LEFT, PB_RIGHT, PB_Y, PB_A, PB_X, PB_B, PB_LB, PB_RB, PB_LT, PB_RT, PB_L3, PB_R3 };
 static void PadBlank(uint8_t* p, uint32_t mask) { for (int i = 0; i < 16; i++) if (kPadBit[i] & mask) { p[0x278 + i] = 0; *(float*)(p + 0x368 + i * 4) = -3.4028235e38f; *(float*)(p + 0x3a8 + i * 4) = -3.4028235e38f; } }
-// A soldier's own L3 (the game changes the skill set with it) reaches the game again. The mod only needs L3 as the first half of its chords (L3 + R3 transforms,
-// L3 + cross left / right picks the Titan), so L3 is held back while it might become one: a plain press is handed to the game when it is let go, a long hold after half a second.
-static float g_padDt = 0.f, g_l3Time = 0.f; static bool g_l3Held = false, g_l3Chord = false; static int g_l3Tap = 0;
+static const uint32_t kPadShiftEdge = 1u << 16; // above the 16 physical button bits
+static bool PadShiftDown(uint32_t b, int fam) {
+    const uint32_t mask = PB_L3 | PB_R3 | (fam == 2 ? 0u : PB_LB | PB_RB);
+    return (b & mask) == mask;
+}
+static const char* PadShiftName(int fam) { return fam == 2 ? "L3+R3" : "LS+RS+LB+RB"; }
+// Delay a soldier's L3 while it might become a shift or a Titan selection (L3 + D-pad left/right).
+// Pass an Xbox two-stick press straight through and don't replay L3 on release.
+static float g_padDt = 0.f, g_l3Time = 0.f; static bool g_l3Held = false, g_l3Chord = false, g_l3Passed = false; static int g_l3Tap = 0;
 static void PadL3(uint8_t* p, uint32_t b) {
     if (b & PB_L3) {
-        if (!g_l3Held) { g_l3Held = true; g_l3Chord = false; g_l3Time = 0.f; }
-        g_l3Time += g_padDt; if (b & (PB_R3 | PB_LEFT | PB_RIGHT)) g_l3Chord = true;
-        if (g_l3Chord) PadBlank(p, PB_L3 | PB_LEFT | PB_RIGHT); else if (g_l3Time < 0.5f) PadBlank(p, PB_L3);
+        if (!g_l3Held) { g_l3Held = true; g_l3Chord = false; g_l3Passed = false; g_l3Time = 0.f; }
+        g_l3Time += g_padDt;
+        if (PadShiftDown(b, g_pad.fam) || (b & (PB_LEFT | PB_RIGHT))) g_l3Chord = true;
+        if (g_l3Chord) PadBlank(p, PB_L3 | PB_LEFT | PB_RIGHT);
+        else if ((b & PB_R3) || g_l3Time >= 0.5f) g_l3Passed = true;
+        else if (!g_l3Passed) PadBlank(p, PB_L3);
         return;
     }
-    if (g_l3Held) { g_l3Held = false; if (!g_l3Chord && g_l3Time < 0.5f) g_l3Tap = 3; }
+    if (g_l3Held) { g_l3Held = false; if (!g_l3Chord && !g_l3Passed) g_l3Tap = 3; }
     if (g_l3Tap > 0) {                                  // the press the game did not see: two frames down, then up, with the game's own "held for / let go for" clocks
         const int i = 14; const float d = g_padDt > 0.f ? g_padDt : 0.016f; g_l3Tap--;
         p[0x278 + i] = g_l3Tap > 0 ? 1 : 0;
@@ -46,8 +55,12 @@ static void PadTake(uint8_t* p) {                                     // right a
     const float x = (std::max)(-1.f, (std::min)(1.f, *(int*)(p + 0x248) / 122.f)), y = (std::max)(-1.f, (std::min)(1.f, -*(int*)(p + 0x24c) / 122.f)); const bool busy = b || x * x + y * y > 0.09f;
     if (busy && g_padOf != p) { g_padOf = p; g_pad.b = 0; static int told = 0; if (told++ < 6) Log("pad: controller in use, kind %d (0 Xbox, 1 PlayStation, 2 Steam)", (int)p[0x128]); }
     if (g_padOf == p) {
-        const uint32_t fresh = b & ~g_pad.b; if (fresh) InterlockedOr(&g_padEdge, (LONG)fresh);
-        g_pad.lx = x; g_pad.ly = y; g_pad.b = b; g_pad.fam = p[0x128] == 1 ? 2 : 1; g_pad.t = GetTickCount(); if (busy) g_padUi = g_pad.fam;
+        uint32_t fresh = b & ~g_pad.b;
+        const int fam = p[0x128] == 1 ? 2 : 1;
+        // Detect the complete combination in one poll, regardless of which button came last.
+        if (PadShiftDown(b, fam) && !PadShiftDown(g_pad.b, fam)) fresh |= kPadShiftEdge;
+        g_pad.lx = x; g_pad.ly = y; g_pad.b = b; g_pad.fam = fam; g_pad.t = GetTickCount(); if (busy) g_padUi = g_pad.fam;
+        if (fresh) InterlockedOr(&g_padEdge, (LONG)fresh);
     }
     if (!g_padOn) return;
     if (OdmShut()) { PadBlank(p, ~(uint32_t)(PB_BACK | PB_START)); *(int*)(p + 0x248) = *(int*)(p + 0x24c) = 0; memset(p + 0x3e8, 0, 16); memset(p + 0x408, 0, 16); *(float*)(p + 0x358) = *(float*)(p + 0x35c) = 0.f; *(float*)(p + 0x428) = *(float*)(p + 0x42c) = -3.4028235e38f; g_padShut++; }      // menu buttons and the right stick (camera) stay

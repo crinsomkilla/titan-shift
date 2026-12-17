@@ -3764,7 +3764,14 @@ static volatile LONG g_cardWait = 0; static char g_hintBuf[48];
 static void ArmScript(int mode) { if (g_armMode) Log("arm: mode %ld had %ld frames, %ld faults", g_armMode, g_armFrames, g_armFaults); if (mode <= 0) { g_armMode = 0; return; } std::vector<Char> v = Collect(); const Char* p = FindPlayer(v); if (p) ArmStart(p->b, mode); Log("arm: mode %d", mode); }
 static void FaceCam(bool on) { std::vector<Char> v = Collect(); const Char* p = FindPlayer(v); if (on && p) SceneGo(1, p->b, 741, 1500.f); else SceneEnd(); }
 static void SelectShifter(const char* name) {
-    if (g_transformed) { Log("shifter: change back first (F10)"); char t[96]; _snprintf_s(t, sizeof(t), _TRUNCATE, "Press %s, then %s picks another Titan", g_keyTfN, g_keyNxN); Card("CHANGE BACK FIRST", g_padUi ? "Press both sticks in, then pick another Titan" : t, 0, 0, 1800); return; }
+    if (g_transformed) {
+        Log("shifter: change back first (F10)");
+        char t[96];
+        if (g_padUi) _snprintf_s(t, sizeof(t), _TRUNCATE, "Press %s, then pick another Titan", PadShiftName(g_padUi));
+        else _snprintf_s(t, sizeof(t), _TRUNCATE, "Press %s, then %s picks another Titan", g_keyTfN, g_keyNxN);
+        Card("CHANGE BACK FIRST", t, 0, 0, 1800);
+        return;
+    }
     const int n = (int)(sizeof(kShifters) / sizeof(kShifters[0]));
     int ix = -1;
     if (!_stricmp(name, "next") || !_stricmp(name, "prev")) { for (int i = 0; i < n; i++) if (kShifters[i].type == (g_shifterType ? g_shifterType : 741)) ix = (i + (name[0] == 'p' ? n - 1 : 1)) % n; if (ix < 0) ix = 0; }
@@ -4084,7 +4091,7 @@ static const char* KeyName(const AtkMove& m) {             // the letter printed
 static int PanelRows(int type, PanelRow* r, int cap, int fam, int* na) { type = BaseOf(type);       // fam: 0 keyboard, 1 Xbox, 2 PlayStation; *na = how many rows are moves, the rest are the keys every form has (jump, run, change back)
     int n = 0; const FormAtk* f = AtkOf(type); for (int i = 0; f && i < kMoves && f->m[i].vk && n < cap; i++) r[n++] = { fam ? PadName(PadOf(f->m[i].vk), fam) : KeyName(f->m[i]), f->m[i].name };
     *na = n; for (const JumpDef& k : kJump) if (k.type == type && n < cap) { r[n++] = { fam ? PadName(PB_A, fam) : "SPACE", "Jump" }; break; }
-    if (BaseOf(type) != 700 && n < cap) r[n++] = { fam ? "STICK" : "SHIFT", fam ? "Run (full push)" : "Run" }; if (n < cap) r[n++] = { fam == 2 ? "L3+R3" : fam ? "LS+RS" : g_keyTfN, "Change back" }; return n;
+    if (BaseOf(type) != 700 && n < cap) r[n++] = { fam ? "STICK" : "SHIFT", fam ? "Run (full push)" : "Run" }; if (n < cap) r[n++] = { fam ? PadShiftName(fam) : g_keyTfN, "Change back" }; return n;
 }
 static DWORD WINAPI PanelThread(LPVOID) {
     FxCtx c; c.wnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "STATIC", "", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
@@ -4829,13 +4836,18 @@ static DWORD WINAPI Worker(LPVOID) {
         bool f9 = kDevTools && focus && (GetAsyncKeyState(VK_F9) & 0x8000);
         bool f10 = focus && (GetAsyncKeyState(g_keyTf) & 0x8000);
         bool f11 = focus && (GetAsyncKeyState(g_keyNx) & 0x8000);
-        {   // controller: both sticks pressed in = transform / change back; left stick held in + cross left / right = the next Titan
-            const uint32_t pe = (uint32_t)InterlockedExchange(&g_padEdge, 0), pd = PadDown(); if ((pd & PB_L3) && (pd & PB_R3) && (pe & (PB_L3 | PB_R3))) f10 = true; was10 = was10 && !(pe & (PB_L3 | PB_R3));
-            if ((pd & PB_L3) && (pe & (PB_LEFT | PB_RIGHT))) SelectShifter((pe & PB_LEFT) ? "prev" : "next");
-        }
+        const uint32_t pe = (uint32_t)InterlockedExchange(&g_padEdge, 0), pd = PadDown();
+        const bool padShift = (pe & kPadShiftEdge) && PadShiftDown(pd, g_pad.fam);
+        if ((pd & PB_L3) && (pe & (PB_LEFT | PB_RIGHT))) SelectShifter((pe & PB_LEFT) ? "prev" : "next");
         if (f11 && !was11) SelectShifter((GetAsyncKeyState(VK_SHIFT) & 0x8000) ? "prev" : "next");
-        if (g_cardWait && g_preloadOk) { g_cardWait = 0; for (int i = 0; i < (int)(sizeof(kShifters) / sizeof(kShifters[0])); i++) if (kShifters[i].type == (g_shifterType ? g_shifterType : 741)) Card(kShifters[i].title, g_padUi ? "Press both sticks in to transform" : (_snprintf_s(g_hintBuf, sizeof(g_hintBuf), _TRUNCATE, "Press %s to transform", g_keyTfN), g_hintBuf), i, (int)(sizeof(kShifters) / sizeof(kShifters[0])), 2200); }
-        if ((f10 && !was10) || WaitForSingleObject(evTrans, 0) == WAIT_OBJECT_0) { if (g_transformed) TransformOff(); else TransformOn(); }
+        if (g_cardWait && g_preloadOk) {
+            g_cardWait = 0;
+            _snprintf_s(g_hintBuf, sizeof(g_hintBuf), _TRUNCATE, "Press %s to transform", g_padUi ? PadShiftName(g_padUi) : g_keyTfN);
+            const int count = (int)(sizeof(kShifters) / sizeof(kShifters[0]));
+            for (int i = 0; i < count; i++) if (kShifters[i].type == (g_shifterType ? g_shifterType : 741))
+                Card(kShifters[i].title, g_hintBuf, i, count, 2200);
+        }
+        if (padShift || (f10 && !was10) || WaitForSingleObject(evTrans, 0) == WAIT_OBJECT_0) { if (g_transformed) TransformOff(); else TransformOn(); }
         if (g_sceneCut && g_transformed && !g_tfBusy) {
             const LONG why = InterlockedExchange(&g_sceneCut, 0);
             Log("transform: %s - changing back so the game can carry on", why == 1 ? "the screen went black (a scene or a respawn)" : "the game is loading or starting a scene");

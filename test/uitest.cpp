@@ -34,11 +34,11 @@ int main(int n, char** a) {
         for (int i = 0; i < f.n && na < 20; i++) r[na++] = { fam ? PadOfVk(VkOf(f.vk[i]), fam) : f.key[i], f.name[i] };
         nt = na; const bool jump = f.type != 790 || true; if (jump) r[nt++] = { fam ? (fam == 2 ? "\4" : "A") : "SPACE", "Jump" };
         if (f.type != 700) r[nt++] = { fam ? "STICK" : "SHIFT", fam ? "Run (full push)" : "Run" };
-        r[nt++] = { fam == 2 ? "L3+R3" : fam ? "LS+RS" : "F10", "Change back" };
+        r[nt++] = { fam == 2 ? "L3+R3" : fam ? "LS+RS+LB+RB" : "F10", "Change back" };
         PanelLay L; PanelLayout(H, f.title, r, na, nt - na, L); if (!FxDib(c, L.w, L.h)) return 1; PanelDraw(c, L, f.title, r, na, nt - na, na > 2 ? 2 : -1);
         sprintf_s(p, "%s\\panel_%d_%d.raw", out, f.type, fam); Save(c, p); printf("%s: %dx%d, %d moves\n", f.title, L.w, L.h, na);
     }
-    const char* cards[][2] = { { "ATTACK TITAN (EREN)", "Press F10 to transform" }, { "WAR HAMMER TITAN (PREDECESSOR)", "Press both sticks in to transform" }, { "CHANGE BACK FIRST", "Press F10, then F11 picks another Titan" }, { "NOT RIGHT NOW", "Titans can only appear while you are out on a mission" }, { "COLOSSAL TITAN (BERTHOLDT)", "Getting ready..." } };
+    const char* cards[][2] = { { "ATTACK TITAN (EREN)", "Press F10 to transform" }, { "WAR HAMMER TITAN (PREDECESSOR)", "Press LS+RS+LB+RB to transform" }, { "CHANGE BACK FIRST", "Press F10, then F11 picks another Titan" }, { "NOT RIGHT NOW", "Titans can only appear while you are out on a mission" }, { "COLOSSAL TITAN (BERTHOLDT)", "Getting ready..." } };
     FxCtx k; const int cw = (int)(H * 0.64f), ch = (int)(H * 0.092f);
     for (int i = 0; i < 5; i++) { if (!FxDib(k, cw, ch)) return 1; CardDraw(k, cards[i][0], cards[i][1], i < 2 || i == 4 ? (i == 4 ? 2 : i == 0 ? 0 : 7) : 0, i < 2 || i == 4 ? 14 : 0); sprintf_s(p, "%s\\card_%d.raw", out, i); Save(k, p); printf("card %d: %dx%d\n", i, cw, ch); }
     return 0;
