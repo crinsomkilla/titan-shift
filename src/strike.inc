@@ -31,7 +31,8 @@ static void StrikeOff(uint8_t* e, float H, bool flash) {       // changing back:
     const int steam[3] = { 1031, 1033, 1034 }; for (int i = 0; i < 3; i++) EffAsk(steam[i], x + StR(-0.15f, 0.15f) * H, y + T * (0.2f + 0.3f * i), z + StR(-0.15f, 0.15f) * H, StR(0.f, 6.f), 0.9f * S, (DWORD)(80 * i), 5000); if (flash) for (int i = 0; i < 5; i++) StBolt(T * StR(0.1f, 0.9f), 0.1f * H, StR(2.f, 4.f) * S, (DWORD)(i * 60));
 }
 // The Colossal Titan's transformation is an explosion (NOTES 55): white flash with shock wave, fire core, a ring of dust running outwards, a stem of smoke that rises and spreads into a cap. Its pressure wave runs 150 m/s up to g_nukeM
-// metres and kills the Titans it passes, the game's own way; people are left alone. Built from effects looked at one by one; the whole has NOT been looked at in the game yet.
+// metres and staggers the Titans it passes once; people are left alone. Built from effects looked at one by one; the whole has NOT been looked at in the game yet.
+static uint32_t g_blastId = 0;
 static volatile LONG g_nukeM = 250; static uint8_t* g_nukeBy = nullptr; static DWORD g_nukeT0 = 0; static float g_nukeP[3] = {}; static int g_nukeN = 0;
 static void StrikeNuke(uint8_t* e, float H) {
     if (!StrikeAt(e, H)) return; const float S = H / 2200.f, x = g_stP[0], y = g_stP[1], z = g_stP[2], T = 0.68f * H;
@@ -43,19 +44,23 @@ static void StrikeNuke(uint8_t* e, float H) {
     for (int i = 0; i < 7; i++) { const float a = i * 1.0472f, d = i == 6 ? 0.f : 0.42f * H; EffAsk(1084, x + cosf(a) * d, y + T * (i == 6 ? 2.6f : 2.25f), z + sinf(a) * d, a, 1.3f * S, (DWORD)(2100 + i * 70), 9500); }   // the cap
     for (int i = 0; i < 12; i++) StBolt(T * StR(0.2f, 2.2f), 0.2f * H, StR(4.f, 8.f) * S, (DWORD)(150 + i * 190));
     }
-    memcpy(g_nukeP, g_stP, 12); g_nukeN = 0; g_nukeT0 = GetTickCount(); g_nukeBy = e; Log("nuke: the Colossal Titan's explosion, pressure wave up to %ld m", g_nukeM);
+    memcpy(g_nukeP, g_stP, 12); g_nukeN = 0; g_nukeT0 = GetTickCount(); ++g_blastId; g_nukeBy = e; Log("nuke: the Colossal Titan's explosion, pressure wave up to %ld m", g_nukeM);
 }
 static void NukeTick(uint8_t* me) {                            // every frame of the form's own update
     if (!g_nukeBy || me != g_nukeBy) return; const float s = (GetTickCount() - g_nukeT0) * 0.001f, lim = g_nukeM * 100.f, r = (std::min)(lim, s * 15000.f);
-    if (s < 2.6f) Shake(FormH() * 0.03f * (1.f - s / 2.8f)); else if (s > 4.f) { Log("nuke: %d Titans killed by it", g_nukeN); g_nukeBy = nullptr; return; }
+    if (s < 2.6f) Shake(FormH() * 0.03f * (1.f - s / 2.8f)); else if (s > 4.f) { CombatLog("nuke: %d Titans struck by it", g_nukeN); g_nukeBy = nullptr; return; }
     __try {
         uint8_t* pool = *(uint8_t**)(me + 0xae0); if (!pool) return;
         for (int li = 0; li < 2; li++) {
             uint8_t* l = *(uint8_t**)(pool + 8 * li); if (!l) continue; const uint64_t cnt = *(uint64_t*)(l + 0xaf0); if (cnt > 350) continue;
             for (uint64_t i = 0; i < cnt; i++) {
-                uint8_t* c = *(uint8_t**)(l + 8 * i); if (!c || c == me || (*(uint64_t*)(c + 0x90) & 2) || *(uint16_t*)(c + 0x44) < 400 || *(c + 0x20b) != 1) continue;
-                uint8_t* ctl = *(uint8_t**)(c + 0xb00); if (!ctl || *(uintptr_t*)ctl != g_base + kRvaControllerVt) continue;
-                const float dx = *(float*)(c + 0x60) - g_nukeP[0], dz = *(float*)(c + 0x68) - g_nukeP[2]; if (dx * dx + dz * dz < r * r && SlayByForm(c)) { g_nukeN++; HitShow(c, nullptr, 0, 4.f); }
+                uint8_t* c = *(uint8_t**)(l + 8 * i);
+                CombatTarget target;
+                if (c == me || !EnemyTarget(c, target)) continue;
+                const CombatBlow blast = {g_blastId, Combat::Blast, Combat::Body, 3, true,
+                    {g_nukeP[0], g_nukeP[1], g_nukeP[2]}, {}, r, {}};
+                const Combat::Point delta = CombatPosition(c)-blast.origin;
+                if (delta.x*delta.x + delta.z*delta.z < r*r && CombatHit(target,blast)) ++g_nukeN;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}

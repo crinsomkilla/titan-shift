@@ -3,7 +3,10 @@
 A mod for A.O.T. 3 / Attack on Titan 3 that lets you transform into the Titan shifters, with their own moves,
 animations, camera scene and lightning. It is now open source.
 
-**Just want to play?** Get the ready-made download here:
+**Combat overhaul playtest** — Read the [build, rollback, and combat guide](COMBAT.md) for this branch.
+Use LS + RS + LB + RB to shift. The original Nexus download below is the upstream version.
+
+**Upstream release**
 https://www.nexusmods.com/attackontitan3/mods/24
 
 ## Change it yourself

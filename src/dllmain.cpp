@@ -117,6 +117,19 @@ static void Log(const char* fmt, ...) {
     LeaveCriticalSection(&g_cs);
 }
 
+// SettingsLoad runs once on the worker. Preserve values already chosen by the player.
+static int ModSetting(const char* section, const char* key, int def, int low, int high, const char* ini) {
+    char text[32];
+    if (!GetPrivateProfileStringA(section, key, "", text, sizeof(text), ini)) {
+        _snprintf_s(text, sizeof(text), _TRUNCATE, "%d", def);
+        if (!WritePrivateProfileStringA(section, key, text, ini))
+            Log("settings: could not add [%s] %s to TitanShift.ini", section, key);
+        return def;
+    }
+    const int value = (int)GetPrivateProfileIntA(section, key, def, ini);
+    return (std::max)(low, (std::min)(high, value));
+}
+
 // ---------------------------------------------------------------- game thread
 
 static void Record(void* c) {
@@ -175,14 +188,26 @@ static uint8_t* volatile g_atkEren = nullptr;                // the driven Eren 
 extern volatile LONG g_drive;
 static uint8_t* volatile g_playerChar = nullptr;              // the Scout while driving (also set by DriveOn)
 // Titan health, health bar, cooldown, keys (NOTES 61). TitanShift.ini fills them (SettingsLoad); script commands "hp", "armor", "regen", "cooldown".
-static volatile LONG g_hpOn = 1, g_hpRevertReq = 0, g_cdSec = 8; static float g_hpArmor = 4.f, g_hpRegen = 0.012f; static DWORD g_cdUntil = 0;
-static volatile float g_hpFrac = 1.f; static volatile DWORD g_hpHitAt = 0; static uint8_t* g_hpFor = nullptr; static bool g_hpSpent = false; static float g_hpPrev = 0.f; static DWORD g_hpTickAt = 0, g_hpLogAt = 0; static float g_hpLogSum = 0.f;
+static volatile LONG g_hpOn = 1, g_hpRevertReq = 0; static float g_hpArmor = 4.f, g_hpRegen = 0.012f;
+#include "endurance.h"
+static ShiftBudget g_shift; // owned by the worker
+static volatile LONG g_tfBusy = 0, g_combatMission = 0;
+static volatile DWORD g_combatMs = 0, g_lastBattleFrame = 0;
+static DWORD CombatNow() { return g_combatMs; }
+static LONG CombatMission() { return g_combatMission; }
+static volatile float g_hpFrac = 1.f; static volatile DWORD g_hpHitAt = 0; static uint8_t* g_hpFor = nullptr; static bool g_hpSpent = false; static float g_hpPrev = 0.f; static DWORD g_hpTickAt = 0;
+#include "resilience.h"
+static Resilience::Rules g_resilienceRules;
+static Resilience::State g_stance = {};
+static volatile LONG g_staggerNotice = 0;
+static float EnemyPower(uint8_t* attackerCtl);
+static void FindIncomingHits(uint8_t* ctl, Resilience::Contacts& contacts, bool use);
 // Berserk (NOTES 62): a move of the Attack Titan. For g_bSec seconds he is faster, reaches further, takes less damage and steams (BerserkStart / BerserkTick, after Card).
 static volatile DWORD g_bUntil = 0, g_bNext = 0; static volatile LONG g_bSec = 25;
 static inline bool Berserk() { return g_bUntil && (LONG)(GetTickCount() - g_bUntil) < 0; }
 static inline float BerserkSpeed() { return Berserk() ? 1.25f : 1.f; } static inline float BerserkReach() { return Berserk() ? 1.25f : 1.f; } static inline float BerserkTough() { return Berserk() ? 2.f : 1.f; }
 static void BerserkStart(); static void BerserkTick();
-static volatile LONG g_blowsToKill = 1, g_blowId = 0; static float g_atkReach = 1.f;      // TitanShift.ini BlowsToKill / AttackReach (NOTES 65): how many separate blows bring a Titan down (1 = one, as ever), and the reach of every blow as a share of its own
+static volatile LONG g_blowId = 0; static float g_atkReach = 1.f;
 static int g_keyTf = VK_F10, g_keyNx = VK_F11; static char g_keyTfN[8] = "F10", g_keyNxN[8] = "F11";      // the key that transforms / changes back, the key that picks the next form
 // The Titan's letter keys are places on the keyboard, not letters: a French (AZERTY) keyboard walks with Z Q S D, a German one is right as well. 'W' here means "the key where a US keyboard has W".
 static int LayoutVk(int vk) {
@@ -335,22 +360,50 @@ static void FeetFlush() {
     if (!g_feetCap || g_feetN < g_feetCap) return; const LONG n = InterlockedExchange(&g_feetCap, 0); FILE* f = nullptr; if (fopen_s(&f, DataPath("feet.bin"), "wb") != 0 || !f) return;
     fwrite(g_feet, sizeof(float) * kFeetCols, n, f); fclose(f); Log("feet: %ld frames written", n);
 }
-// Titan health (NOTES 61). The driven Titan's own gauge (ctl+0x360: entries of 0x2c bytes at +0x1cc0, current at +0, maximum at +4, kind byte at +0x28; kind 0 = health) really falls when Titans hit him. It used to be
-// filled up every frame. Now what the game took off is divided by g_hpArmor, he heals slowly when nobody has hit him for 6 s, and at 3 % the form gives out: g_hpRevertReq makes the worker change him back
-// (the body falls and lies there, corpse.inc), so the game never gets to kill him. Game thread, every update of the driven Titan; false: no gauge found, the old refill applies.
+// Game-thread gauge changes are frequent in crowds. Never wait for the log.
+struct HpSample { int type, attackers; float loss, taken, left, full, pressure; bool stagger; };
+static HpSample g_hpSample = {};
+static volatile LONG g_hpSampleReady = 0;
+
+// The form uses its native gauge. At 3% HP the worker returns to Scout form.
+// Without a valid gauge let the original refill fallback handle the form.
 static bool HealthTick(uint8_t* ch, uint8_t* ctl) {
     uint8_t* g = *(uint8_t**)(ctl + 0x360); if (!g || !(*(uint32_t*)(ctl + 0x1f4) & 0x800)) return false;
     float* cur = nullptr; float* mx = nullptr; for (int i = 0; i < 10; i++) if (*(g + 0x1ce8 + i * 0x2c) == 0) { cur = (float*)(g + 0x1cc0 + i * 0x2c); mx = (float*)(g + 0x1cc4 + i * 0x2c); break; }
     if (!cur || !(*mx > 1.f)) return false;
-    const DWORD now = GetTickCount(); const float full = *mx;
-    if (ch != g_hpFor) { g_hpFor = ch; g_hpPrev = *cur = full; g_hpTickAt = now; g_hpHitAt = 0; g_hpFrac = 1.f; g_hpRevertReq = 0; g_hpSpent = false; Log("hp: the Titan starts with %.0f (the game's own gauge), toughness %.1f, healing %.1f %% a second", full, g_hpArmor, g_hpRegen * 100.f); }
-    float v = *cur; const float dt = (std::min)(0.25f, (now - g_hpTickAt) * 0.001f); g_hpTickAt = now;
-    if (v < g_hpPrev - 0.01f) {
-        const float d = g_hpPrev - v, eff = d / (std::max)(0.1f, g_hpArmor * BerserkTough()); v = g_hpPrev - eff; g_hpHitAt = now | 1u; g_hpLogSum += d;
-        if (now - g_hpLogAt > 400) { Log("hp: the game took %.0f off, counted %.0f: %.0f of %.0f left", g_hpLogSum, g_hpLogSum / (std::max)(0.1f, g_hpArmor), v, full); g_hpLogAt = now; g_hpLogSum = 0.f; }
+    const DWORD now = CombatNow();
+    const float full = *mx;
+    if (ch != g_hpFor) {
+        g_hpFor = ch;
+        g_hpPrev = *cur = full;
+        g_hpTickAt = g_hpHitAt = now;
+        g_hpFrac = 1.f;
+        g_hpRevertReq = 0;
+        g_hpSpent = false;
+        g_stance = {};
+        g_staggerNotice = 0;
     }
-    else if (g_hpRegen > 0.f && now - g_hpHitAt > 6000 && v < full) v = (std::min)(full, v + full * g_hpRegen * dt);
-    if (v <= full * 0.03f) { v = full * 0.03f; if (!g_hpSpent) { g_hpSpent = true; g_hpRevertReq = 1; Log("hp: the Titan has no strength left, the form gives out"); } }
+    float v = *cur;
+    const float dt = (std::min)(0.25f, (now - g_hpTickAt) * 0.001f);
+    g_hpTickAt = now;
+    const float loss = g_hpPrev - v;
+    Resilience::Contacts hits = {};
+    FindIncomingHits(ctl, hits, loss > 0.01f);
+    if (loss > 0.01f) {
+        const int type = BaseOf(*(uint16_t*)(ch + 0x44));
+        const Resilience::Result hit = g_stance.hit(g_resilienceRules, now, type, loss, full, hits);
+        const float taken = hit.damage / (std::max)(0.1f, g_hpArmor * BerserkTough());
+        v = g_hpPrev - taken;
+        if (taken > 0.f) g_hpHitAt = now;
+        if (hit.stagger && v > full * 0.03f) InterlockedExchange(&g_staggerNotice, type);
+        if (InterlockedCompareExchange(&g_hpSampleReady, 1, 0) == 0) {
+            g_hpSample = { type, hits.count, loss, taken, v, full, g_stance.pressure, hit.stagger };
+            InterlockedExchange(&g_hpSampleReady, 2);
+        }
+    } else if (g_hpRegen > 0.f && now - g_hpHitAt > 6000 && v < full) {
+        v = (std::min)(full, v + full * g_hpRegen * dt);
+    }
+    if (v <= full * 0.03f) { v = full * 0.03f; if (!g_hpSpent) { g_hpSpent = true; g_hpRevertReq = 1; } }
     *cur = v; g_hpPrev = v; g_hpFrac = v / full; return true;
 }
 static void CorpseTick(uint8_t* ch, bool late); static bool IsCorpse(const uint8_t* c); static void ArmAt(int where); static void NukeTick(uint8_t* me); static void Govern(uint8_t* me); static void GateTick(uint8_t* ch); static void WakeScout(); static uint8_t* volatile g_sleepCtl = nullptr; static uint32_t g_srOn = 0; static void ProbeRound(const float* pos); static void ScanRow(); static void ScanStart(const float* p); static void StepRecTick(uint8_t* me); static void StepRecOff(); static void WallTick(uint8_t* ch, bool form); static volatile LONG g_probeReq = 0, g_scoutSleep = 1; static volatile LONG g_govReset = 0;
@@ -368,6 +421,7 @@ static void FrameTime(float dt) {
 }
 static inline void FrameStep() { LARGE_INTEGER n; QueryPerformanceCounter(&n); g_stepQpc = n.QuadPart; InterlockedIncrement(&g_ftSteps); }
 static void TfClockHook(void* character, float dt); static volatile LONG g_tcOn = 0;
+static float EnemyReactionTick(uint8_t* ch, float dt);
 static void UpdateHook(void* character, float dt) {
     const unsigned long long cyc0 = __rdtsc(); if (g_tcOn) TfClockHook(character, dt);
     const bool traced = g_traceCap && character == g_atkEren; if (traced) TraceAt('A', (uint8_t*)character);
@@ -417,6 +471,7 @@ static void UpdateHook(void* character, float dt) {
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
+    dt = EnemyReactionTick((uint8_t*)character, dt);
     const unsigned long long cyc1 = __rdtsc(); g_original(character, dt); const unsigned long long cyc2 = __rdtsc(); CorpseTick((uint8_t*)character, true);
     if (traced) TraceAt('C', (uint8_t*)character);
     if (g_feetCap && character == g_atkEren) FeetAt((uint8_t*)character);
@@ -1199,6 +1254,15 @@ static void MissionTick() {
 static void PoolTickHook(void* pool) {
     if (kDevTools) MissionTick();
     const int mode = GameMode(); const bool battle = BattleMode(mode);
+    // Use the existing pool update rather than wall time for combat and recovery.
+    // The game also calls its battle path at HQ and before a mission.
+    static BattleClock clock;
+    const DWORD now = GetTickCount();
+    const bool between = mode == 5 || mode == 12;
+    const bool active = battle && !between && !g_tfBusy && !g_scene && !g_sceneCut;
+    if (clock.frame(now, active, between)) InterlockedIncrement(&g_combatMission);
+    g_combatMs = clock.elapsed;
+    g_lastBattleFrame = active ? now : 0;
     { static int seen = -2; if (mode != seen) { seen = mode; Log("game mode %d (%s)", mode, battle ? "a battle: Titans can appear" : "no battle: Titans stay off"); } }
     { static int play = -2; if (mode != 14 && mode != play) {            // 14 is the pause menu: the mission goes on behind it
         const bool scene = mode >= 0 && (mode <= 3 || mode == 5 || mode == 27 || mode == 28 || (mode == 12 && play >= 0 && BattleMode(play)));      // loading, the screen before a mission, back at headquarters
@@ -1309,6 +1373,21 @@ struct HitSlot { uint8_t* volatile form; uint8_t* volatile scout; volatile LONG 
 struct CarrySlot { uint8_t* volatile ctl; volatile LONG on, n; float v[4]; volatile LONG hold; volatile float mul; LONG pad[2]; };      // hold: write the speed every frame, not only on the first one
 static const uintptr_t kRvaHit = 0x2a729f0, kRvaAttacker = 0x29b7a10, kRvaMove = 0x2a23b20;
 static HitSlot* g_hit = nullptr; static CarrySlot* g_carry = nullptr; static bool g_hitHooked = false, g_moveHooked = false; static LONG64 g_hitOrigQ = 0, g_moveOrigQ = 0;
+// HitSlot contains controller identities. A contact with no actual HP loss
+// cannot wear down armor. Discard old contacts on every gauge update.
+static void FindIncomingHits(uint8_t* ctl, Resilience::Contacts& contacts, bool use) {
+    static uint32_t seen = 0;
+    if (!g_hit) return;
+    const uint32_t n = (uint32_t)g_hit->n;
+    if (!use) { seen = n; return; }
+    if (n - seen > 32) seen = n - 32;
+    for (; seen != n; ++seen) {
+        const auto& r = g_hit->ring[seen & 31];
+        uint8_t* attacker = (uint8_t*)r.attacker;
+        if (r.victim != (uint64_t)ctl || r.dropped || !attacker || attacker == ctl || attacker == g_hit->scout) continue;
+        contacts.add((uintptr_t)attacker, EnemyPower(attacker));
+    }
+}
 struct Asm {                                                 // small helper: bytes, 64-bit constants and short jumps to one common label
     uint8_t* p; uint8_t* fix[8]; int nf;
     void b(std::initializer_list<int> l) { for (int x : l) *p++ = (uint8_t)x; }
@@ -1395,6 +1474,12 @@ static void TimeHook(uint8_t* scene, uint8_t* t, float real, float dt) {
 }
 static uint16_t CtlType(uint8_t* ctl);
 static void HitLog() {                                       // worker: who hit the form or the Scout
+    if (g_hpSampleReady == 2) {
+        const HpSample hp = g_hpSample;
+        InterlockedExchange(&g_hpSampleReady, 0);
+        Log("hp: form %d, %d attackers, %.1f raw, %.1f taken, %.1f/%.1f, pressure %.1f%s",
+            hp.type, hp.attackers, hp.loss, hp.taken, hp.left, hp.full, hp.pressure, hp.stagger ? " - staggered" : "");
+    }
     static LONG seen = 0; static int told = 0; if (!g_hit) return; const LONG n = g_hit->n; if (n - seen > 32) seen = n - 32;
     for (; seen < n; seen++) { const auto& r = g_hit->ring[seen & 31]; if (told++ > 400) continue; uint8_t* at = (uint8_t*)r.attacker; int ty = -1, tm = -1, kd = -1; __try { if (at) { ty = CtlType(at); tm = *(at + 0x90); } if (r.row) kd = *(uint8_t*)(r.row + 0x72); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         Log("hit: on %s by %s (type %d, team %d), blow kind %02x -> %s", r.victim == (uint64_t)g_hit->form ? "the form" : "the Scout", !at ? "nobody" : at == g_hit->form ? "the form itself" : at == g_hit->scout ? "his own Scout" : "somebody else", ty, tm, kd, r.dropped ? "ignored" : "counts"); }
@@ -2595,11 +2680,12 @@ static void WpnSync(uint8_t* ctl, int type, bool busy) {     // every frame: wha
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
-static float FormH(); static uint8_t* volatile g_aimTgt = nullptr; static volatile LONG g_poiseT = 0;      // the Titan a blow is meant for; until when hits do not stagger the form
-static void PoiseTick(int type) {                            // a real hit staggers him once, then he stands firm for a while; nothing interrupts a blow or a jump; the Armored and the Colossal Titan never flinch
-    static LONG seen = 0; if (!g_hit) return; const LONG n = g_hit->n; if (n - seen > 32 || n < seen) seen = n; const LONG now = (LONG)GetTickCount();
-    for (; seen < n; seen++) { const auto& r = g_hit->ring[seen & 31]; if (r.victim == (uint64_t)g_hit->form && !r.dropped && r.attacker) g_poiseT = now + 6500; }
-    g_hit->poise = g_runOn || g_jumping || BaseOf(type) == 710 || BaseOf(type) == 700 || now - g_poiseT < 0;
+static float FormH(); static uint8_t* volatile g_aimTgt = nullptr;
+// The old poise gate discarded entire incoming hits, including HP damage.
+// Keep the self-hit filter. Apply the additional stagger only at the gauge threshold.
+static bool PoiseTick(int type) {
+    if (g_hit) g_hit->poise = g_hpOn ? 0 : 1;
+    return g_hpOn && g_hpFor == g_atkEren && g_stance.stunned(CombatNow(), type == 700);
 }
 static volatile LONG g_scrKey = 0;                          // script: 1.. = row of the form's move table (light / heavy / special = the first row of that kind, "ability <n>")
 static volatile LONG g_atkForce = 0;                        // script "atkanim <id>": the next blow plays this state instead
@@ -2638,70 +2724,133 @@ static uint32_t RoarState(int group) {                       // the great roar o
     return small_;
 }
 
-// What was thrown needs its time to get there: the Titan it is meant for goes down when it arrives.
-struct Fly { uint8_t* c; DWORD at; uint16_t type; float d; }; static Fly g_fly[32] = {}; static int g_flyN = 0;
-static bool FlyAdd(uint8_t* c, float d) { for (int i = 0; i < g_flyN; i++) if (g_fly[i].c == c) return false; if (g_flyN >= 32) return false; g_fly[g_flyN++] = { c, GetTickCount() + (DWORD)(std::min)(2000.f, d / 14.f), *(uint16_t*)(c + 0x44), d }; return true; }      // 140 m/s
+#include "contact.h"
+static int g_aggroMeters = 65;
+static bool CombatReactionsEnabled() { return g_drive && g_transformed && !g_scene && !g_sceneCut && !g_tfBusy; }
+// Game updates can post a diagnostic without waiting for disk or the worker.
+// Drop excess samples in very large crowds.
+struct CombatLine { volatile LONG state; char text[256]; };
+static CombatLine g_combatLog[32] = {};
+static volatile LONG g_combatLine = 0;
+static void CombatLog(const char* fmt, ...) {
+    CombatLine& line = g_combatLog[(unsigned)InterlockedIncrement(&g_combatLine) & 31u];
+    if (InterlockedCompareExchange(&line.state, 1, 0)) return;
+    va_list args;
+    va_start(args, fmt);
+    _vsnprintf_s(line.text, sizeof(line.text), _TRUNCATE, fmt, args);
+    va_end(args);
+    InterlockedExchange(&line.state, 2);
+}
+static void CombatFlush() {
+    for (CombatLine& line : g_combatLog) if (line.state == 2) {
+        Log("%s", line.text);
+        InterlockedExchange(&line.state, 0);
+    }
+}
+#include "reaction.inc"
+#include "combat.inc"
+
+// Keep each projectile's launch direction and original move. By arrival the
+// shifter may be playing another combo, facing away or already gone.
+struct Fly {
+    CombatTarget target;
+    CombatBlow attack;
+    DWORD at;
+};
+static Fly g_fly[32] = {};
+static int g_flyN = 0;
+static bool FlyAdd(const CombatTarget& t, const CombatBlow& attack, float distance) {
+    if (g_flyN >= 32) return false;
+    for (int i=0; i<g_flyN; ++i)
+        if (g_fly[i].attack.id == attack.id && SameTarget(g_fly[i].target,t)) return false;
+    g_fly[g_flyN++] = {t, attack, CombatNow() + (DWORD)(std::min)(2000.f, distance/14.f)};
+    return true;
+}
+
+static bool InFlightPath(const CombatBlow& attack, Combat::Point delta) {
+    const float along = Combat::Dot(delta,attack.heading);
+    const float miss = fabsf(delta.x*attack.heading.z - delta.z*attack.heading.x);
+    const float width = attack.source == Combat::Volley ? 900.f + along*0.40f : 350.f + along*0.05f;
+    return along > 0.f && along <= attack.reach && miss <= width && fabsf(delta.y) < 4000.f;
+}
 static void FlyTick(uint8_t* me) {
-    if (!g_flyN) return; const DWORD now = GetTickCount();
-    for (int k = 0; k < g_flyN; ) {
-        if ((int)(now - g_fly[k].at) < 0) { k++; continue; }
-        const Fly f = g_fly[k]; g_fly[k] = g_fly[--g_flyN];
-        __try {                                                 // only if he still stands in one of the game's lists
-            uint8_t* pool = *(uint8_t**)(me + 0xae0);
-            for (int li = 0; pool && li < 2; li++) { uint8_t* l = *(uint8_t**)(pool + 8 * li); if (!l) continue; const uint64_t cnt = *(uint64_t*)(l + 0xaf0); if (cnt > 350) continue;
-                for (uint64_t i = 0; i < cnt; i++) if (*(uint8_t**)(l + 8 * i) == f.c) { uint8_t* ctl = *(uint8_t**)(f.c + 0xb00); if (*(uint16_t*)(f.c + 0x44) == f.type && ctl && *(uintptr_t*)ctl == g_base + kRvaControllerVt && *(f.c + 0x20b) == 1 && SlayByForm(f.c)) { HitShow(f.c, nullptr, 0, FormH() / 1500.f, false); Log("attack: the throw arrives - Titan %p (type %u) %.0f m away goes down", f.c, (unsigned)f.type, f.d / 100.f); } li = 2; break; } }
+    if (!g_flyN) return;
+    const DWORD now = CombatNow();
+    for (int k=0; k<g_flyN; ) {
+        if ((LONG)(now-g_fly[k].at) < 0) { ++k; continue; }
+        const Fly f = g_fly[k];
+        g_fly[k] = g_fly[--g_flyN];
+        __try {
+            uint8_t* pool = *(uint8_t**)(me+0xae0);
+            for (int li=0; pool && li<2; ++li) {
+                uint8_t* list = *(uint8_t**)(pool+8*li);
+                if (!list) continue;
+                const uint64_t count = *(uint64_t*)(list+0xaf0);
+                if (count > 350) continue;
+                for (uint64_t i=0; i<count; ++i) {
+                    uint8_t* ch = *(uint8_t**)(list+8*i);
+                    if (ch != f.target.ch) continue;
+                    CombatTarget t;
+                    if (EnemyTarget(ch,t) && SameTarget(f.target,t) &&
+                        InFlightPath(f.attack, CombatPosition(ch)-f.attack.origin)) CombatHit(t,f.attack);
+                    li = 2;
+                    break;
+                }
+            }
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 }
-// With BlowsToKill above 1 a Titan takes one count per blow (a blow strikes on every frame of its window, so the counts are kept per blow, g_blowId); the count of a Titan not hit for 20 s starts again.
-struct BlowHit { uint8_t* c; LONG blow; int n; DWORD at; }; static BlowHit g_bh[64]; static unsigned g_bhNext = 0;
-static bool BlowTakes(uint8_t* c, bool* fresh, int* n) {          // true: he has taken as many blows as the ini asks for; *fresh: this is the first frame of this blow for him
-    const DWORD now = GetTickCount(); BlowHit* b = nullptr; for (BlowHit& e : g_bh) if (e.c == c && (DWORD)(now - e.at) < 20000u) { b = &e; break; }
-    if (!b) { b = &g_bh[g_bhNext++ & 63u]; b->c = c; b->blow = -1; b->n = 0; }
-    *fresh = b->blow != g_blowId; if (*fresh) { b->blow = g_blowId; b->n++; } b->at = now; *n = b->n; return b->n >= g_blowsToKill;
-}
-// Strikes what a blow reaches at this moment; called on every frame of its hit window, so a Titan he runs or swings past is hit too. Returns how many went down.
-// mode 0: in front of him within reach, or touched by a hand or a foot; 1: the first Titan along the heading; 2: everything around him; 3: a hail of stones, everything in a wedge along the heading; 4: as 1, but thrown (it flies there).
-static int StrikeAround(uint8_t* me, float reach, int mode, const float* head) {
-    int n = 0; const float big = FormH() / 1500.f; float bone[4][3]; int bn = 0;
+
+// One shared resolver for melee, aimed shots, radial attacks, hail and throws.
+// A sweep can span several frames but each enemy takes it only once.
+static int StrikeAround(uint8_t* me, float reach, int mode, const float* head, bool land) {
+    if (!(reach > 0.f) || mode < 0 || mode > 4) return 0;
+    int n = 0;
     __try {
-        const float* mp = (const float*)(me + 0x60); const float* mf = (const float*)(me + 0x70);
-        float fx = mf[0], fz = mf[2]; const float fl = sqrtf(fx * fx + fz * fz); if (fl > 0.01f) { fx /= fl; fz /= fl; }
-        if (mode == 1 || mode == 3 || mode == 4) { fx = head[0]; fz = head[1]; } if (mode == 0) { uint8_t* mc = *(uint8_t**)(me + 0xb00); for (int sl : { 16, 17, 26, 27 }) if (BoneAt(mc, sl, bone[bn])) bn++; }
-        uint8_t* pool = *(uint8_t**)(me + 0xae0); if (!pool) return 0; uint8_t* first = nullptr; float firstD = 1e9f; g_run.near_ = 1e9f;
-        for (int li = 0; li < 2; li++) {
-            uint8_t* l = *(uint8_t**)(pool + 8 * li); if (!l) continue;
-            const uint64_t cnt = *(uint64_t*)(l + 0xaf0); if (cnt > 350) continue;
-            for (uint64_t i = 0; i < cnt; i++) {
-                uint8_t* c = *(uint8_t**)(l + 8 * i);
-                if (!c || c == me || (*(uint64_t*)(c + 0x90) & 2)) continue;
-                uint8_t* ctl = *(uint8_t**)(c + 0xb00);
-                if (!ctl || *(uintptr_t*)ctl != g_base + kRvaControllerVt || Dying(ctl) || *(c + 0x20b) != 1) continue;
-                const float tx = *(float*)(c + 0x60), ty = *(float*)(c + 0x64), tz = *(float*)(c + 0x68), dx = tx - mp[0], dy = ty - mp[1], dz = tz - mp[2];
-                const float d = sqrtf(dx * dx + dz * dz), co = d > 1.f ? (dx * fx + dz * fz) / d : 1.f; if (d < g_run.near_) { g_run.near_ = d; g_run.side = co; }
-                bool hit = false;
-                if (mode == 2) hit = d <= reach && fabsf(dy) < 4000.f;
-                else if (mode == 3) hit = d < reach && fabsf(dy) < 4000.f && co > 0.f && fabsf(dx * fz - dz * fx) < 900.f + d * 0.40f;
-                else if (mode == 1 || mode == 4) { if (co > 0.f && d < reach && fabsf(dx * fz - dz * fx) < 350.f + d * 0.05f && d < firstD) { first = c; firstD = d; } }
-                else {
-                    hit = d <= reach && fabsf(dy) < 2500.f && (d <= reach * 0.45f || co >= 0.2f);
-                    for (int k = 0; k < bn && !hit; k++) { const float bx = bone[k][0] - tx, bz = bone[k][2] - tz, by = bone[k][1] - ty, r = 450.f * big; hit = bx * bx + bz * bz < r * r && by > -400.f && by < 1700.f; }
-                }
-                const uint32_t hp = *(uint32_t*)(c + 0xc8);
-                if (hit && mode == 3) { if (FlyAdd(c, d)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", c, (unsigned)*(uint16_t*)(c + 0x44), d / 100.f); } }
-                else if (hit) {
-                    bool fresh = true, dead = true; int nb = 1; if (g_blowsToKill > 1) dead = BlowTakes(c, &fresh, &nb);
-                    if (dead && SlayByForm(c)) { n++; HitShow(c, bn ? bone : nullptr, bn, big); Log("attack: hit - Titan %p (type %u, hp %u) %.0f m away goes down", c, (unsigned)*(uint16_t*)(c + 0x44), hp, d / 100.f); }
-                    else if (!dead && fresh) { n++; HitShow(c, bn ? bone : nullptr, bn, big, 1.f / (float)g_blowsToKill); Log("attack: hit - Titan %p (type %u) %.0f m away, blow %d of %ld", c, (unsigned)*(uint16_t*)(c + 0x44), d / 100.f, nb, (long)g_blowsToKill); }
+        CombatBlow attack = {};
+        attack.id = (uint32_t)g_blowId;
+        attack.source = (Combat::Source)mode;
+        attack.move = Combat::MoveFor(g_run.id);
+        attack.kind = g_run.kind;
+        attack.colossal = BaseOf(CharType(me)) == 700;
+        attack.origin = CombatPosition(me);
+        attack.heading = {head[0],0.f,head[1]};
+        attack.reach = reach;
+        if (mode == Combat::Melee) {
+            attack.path = SwingPath(me, g_run.id);
+            float f[2];
+            if (Facing(me,f)) attack.heading = {f[0],0.f,f[1]};
+        }
+        uint8_t* pool = *(uint8_t**)(me+0xae0);
+        if (!pool) return 0;
+        CombatTarget first = {};
+        float firstD = 1e9f;
+        g_run.near_ = 1e9f;
+        for (int li=0; li<2; ++li) {
+            uint8_t* list = *(uint8_t**)(pool+8*li);
+            if (!list) continue;
+            const uint64_t count = *(uint64_t*)(list+0xaf0);
+            if (count > 350) continue;
+            for (uint64_t i=0; i<count; ++i) {
+                uint8_t* ch = *(uint8_t**)(list+8*i);
+                CombatTarget t;
+                if (ch == me || !EnemyTarget(ch,t)) continue;
+                const Combat::Point delta = CombatPosition(ch)-attack.origin;
+                const float d = sqrtf(delta.x*delta.x+delta.z*delta.z);
+                const float cosine = d > 1.f ? Combat::Dot(delta,attack.heading)/d : 1.f;
+                if (d < g_run.near_) { g_run.near_ = d; g_run.side = cosine; }
+                if (mode == Combat::Area) {
+                    if (d <= reach && fabsf(delta.y) < 4000.f && CombatHit(t,attack)) ++n;
+                } else if (mode == Combat::Melee) {
+                    if (d <= reach && fabsf(delta.y) < 2500.f && (cosine >= 0.2f || d <= 0.25f*reach)
+                        && CombatHit(t,attack,land)) ++n;
+                } else if (InFlightPath(attack,delta)) {
+                    if (mode == Combat::Volley) { if (FlyAdd(t,attack,d)) ++n; }
+                    else if (d < firstD) { first = t; firstD = d; }
                 }
             }
         }
-        if (first && mode == 4) { if (FlyAdd(first, firstD)) { n++; Log("attack: thrown at Titan %p (type %u) %.0f m away", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f); } }
-        else if (first) {
-            bool fresh = true, dead = true; int nb = 1; if (g_blowsToKill > 1) dead = BlowTakes(first, &fresh, &nb);
-            if (dead && SlayByForm(first)) { n++; HitShow(first, nullptr, 0, big); Log("attack: shot - Titan %p (type %u) %.0f m away goes down", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f); }
-            else if (!dead && fresh) { n++; HitShow(first, nullptr, 0, big, 1.f / (float)g_blowsToKill); Log("attack: shot - Titan %p (type %u) %.0f m away, blow %d of %ld", first, (unsigned)*(uint16_t*)(first + 0x44), firstD / 100.f, nb, (long)g_blowsToKill); }
-        }
+        if (first.ch && (mode == Combat::Throw ? FlyAdd(first,attack,firstD) : CombatHit(first,attack))) ++n;
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return n;
 }
@@ -2926,11 +3075,16 @@ static void AttackEnd(uint8_t* me) {
     }
 }
 // Once per frame for the driven Titan. Returns true while a blow is being played (the stick is ignored then).
-static bool AttackFrame(uint8_t* slot0, uint8_t* me, float dt, bool moveHeld) {
+static bool AttackFrame(uint8_t* slot0, uint8_t* me, float dt, bool moveHeld, bool staggered) {
     FlyTick(me);
     static uint32_t was = 0; uint32_t down = 0; const bool focus = GameHasFocus(), kl = g_scrAttack != 0; uint32_t pad = PadDown(); if (pad & PB_L3) pad = 0;
     if (const FormAtk* f = AtkOf((int)*(uint16_t*)(me + 0x44))) for (int i = 0; i < kMoves && f->m[i].vk; i++) { const bool kb = focus && (GetAsyncKeyState(LayoutVk(f->m[i].vk)) & 0x8000); if (kb || PadHit(pad, f->m[i].vk) || (i == 0 && kl)) { if (kb) g_padUi = 0; down |= 1u << i; if (!(was & (1u << i))) g_want = i + 1; } }
     was = down;
+    if (staggered) {
+        if (g_run.on) AttackEnd(me);
+        g_want = 0;
+        return false;
+    }
     const LONG sk = InterlockedExchange(&g_scrKey, 0); if (sk > 0) g_want = (int)sk; else if (sk < 0) { const FormAtk* f = AtkOf((int)*(uint16_t*)(me + 0x44)); for (int i = 0; f && i < kMoves && f->m[i].vk; i++) if (f->m[i].kind == -sk) { g_want = i + 1; break; } if (!f) g_want = 1; }
     if (g_jumping) { if (g_run.on) AttackEnd(me); return false; }                       // a blow asked for in the air follows the landing
     if (!g_run.on) {
@@ -2976,7 +3130,7 @@ static bool AttackFrame(uint8_t* slot0, uint8_t* me, float dt, bool moveHeld) {
     if (g_run.seen && !g_run.hid && type == 780) if (const HitInfo* hd = HitOf(type, clip, cur)) if (hd->drop) { g_run.hid = true; WpnHide(*(uint8_t**)(me + 0xb00), hd->drop & ~(hd->wpn ? 1 << (hd->wpn - 1) : 0)); }
     if (g_run.seen && !g_run.dropped && type == 780) if (const HitInfo* hd = HitOf(type, clip, cur)) if (hd->drop && t >= (hd->make > 0.f ? hd->make + 1.30f : hd->w1 + 0.05f)) { g_run.dropped = true; WpnDrop(me, hd->drop, hd->wpn); }
     {   const HitInfo* hi = HitOf(type, clip, cur); const int mode = hi ? hi->mode : 0; const float reach = (hi ? hi->reach : ff ? ff->reach : 1500.f) * BerserkReach() * g_atkReach; const bool blow = g_strikeOn && g_run.kind < 4 && !g_run.none, sweep = blow && (mode == 0 || mode == 2) && !out && g_run.seen && t >= g_run.w0 - 0.10f && (g_run.open || t <= g_run.w1 + 0.15f);
-        const int n = (sweep || (blow && land)) ? StrikeAround(me, reach, mode, g_head) : 0; g_run.total += n;
+        const int n = (sweep || (blow && land)) ? StrikeAround(me, reach, mode, g_head, land) : 0; g_run.total += n;
         if (n && !g_run.froze && mode != 3 && mode != 4) { g_run.froze = true; g_run.stop = g_run.kind == 1 ? 0.06f : 0.10f; g_pace = 0.06f; Shake(FormH() * (g_run.kind == 1 ? 0.010f : 0.018f)); }
         if (land) {
             if (!g_run.total && blow && g_run.near_ < 6000.f) Log("attack: blow lands %.2f s after the button (0 hit; the nearest Titan is %.1f m away, %.0f degrees off)", all, g_run.near_ / 100.f, acosf((std::max)(-1.f, (std::min)(1.f, g_run.side))) * 57.3f); else Log("attack: blow lands %.2f s after the button (%d hit)", all, g_run.total);
@@ -3527,8 +3681,9 @@ static void InputHook(uint8_t* cmd, uint8_t* ctx) {
                 }
                 const float l = sqrtf(ax * ax + az * az); g_stick[0] = l > 1e-3f ? ax / l : 0.f; g_stick[1] = l > 1e-3f ? az / l : 0.f;
             }
-            WpnTick(ctl, BaseOf(g_driveType)); WpnSync(ctl, BaseOf(g_driveType), g_run.on); PoiseTick(BaseOf(g_driveType));
-            const bool fighting = AttackFrame(cmd - 0x1520 + 0x20, g_driveChar, fdt, moveHeld);
+            WpnTick(ctl, BaseOf(g_driveType)); WpnSync(ctl, BaseOf(g_driveType), g_run.on);
+            const bool staggered = PoiseTick(BaseOf(g_driveType));
+            const bool fighting = AttackFrame(cmd - 0x1520 + 0x20, g_driveChar, fdt, moveHeld, staggered);
             if (g_driveClear) ClearTarget(g_driveChar);   // the AI thinks before this point; forget whatever it just picked
             {
                 static uint64_t l0 = ~0ull, l1 = 0, l2 = 0, l3 = 0; static LONG lm = -1;
@@ -3544,7 +3699,7 @@ static void InputHook(uint8_t* cmd, uint8_t* ctx) {
             float F = 0.f, R = 0.f; bool run = false;
             float dir[2] = { 0.f, 0.f };
             bool moving = false;
-            if (fighting) {}                              // the blow's own motion moves him, its heading was chosen at the button press
+            if (fighting || staggered) {}                 // let the active animation play without stick movement
             else if (g_scrOn) {                           // a test script supplies the input (works while the game window is in the background)
                 if (g_scrMove) {
                     const float a = g_scrDeg * 3.14159265f / 180.f;
@@ -3559,8 +3714,8 @@ static void InputHook(uint8_t* cmd, uint8_t* ctx) {
                 }
             }
             const int wantMove = moving ? (run ? 2 : 1) : 0; 
-            const bool inAir = JumpFrame(cmd - 0x1520 + 0x20, g_driveChar, ctl, dir, wantMove, fdt, !fighting);
-            if (!fighting && !inAir) LocoFrame(cmd - 0x1520 + 0x20, wantMove, g_driveChar, dir, fdt); else g_camRun = 0;
+            const bool inAir = JumpFrame(cmd - 0x1520 + 0x20, g_driveChar, ctl, dir, wantMove, fdt, !fighting && !staggered);
+            if (!fighting && !inAir && !staggered) LocoFrame(cmd - 0x1520 + 0x20, wantMove, g_driveChar, dir, fdt); else g_camRun = 0;
             if (inAir) moving = false;
             PaceWrite(cmd - 0x1520 + 0x20, fdt); HullTick((const float*)(*(uint8_t**)(ctl + 0x2f8) + 0x20), 1200.f);
             if (fighting) { dir[0] = g_head[0]; dir[1] = g_head[1]; }
@@ -3680,10 +3835,11 @@ static void DriveOn(uint8_t* only = nullptr) {
     }
     g_driveCtl = ectl; g_driveType = CtlType(ectl);
     g_playerCtl = pctl; g_playerType = CtlType(pctl);
+    g_flyN = 0; g_combatNotice = 0;
     g_driveChar = eren->b; g_playerChar = p->b; g_atkEren = eren->b; g_atkTarget = nullptr; g_atkHeld = 0; g_atkActive = 0; g_atkSavedTeam = -1; g_run = {}; g_runOn = 0; g_want = 0;
     g_driveFrames = g_freezeFrames = g_inputFaults = g_pinFrames = 0;
     g_ringHead = 0;
-    g_savedTeam = -1; g_wpn = 0; g_roarAsk = 0; g_poiseT = (LONG)GetTickCount(); g_aimTgt = nullptr; if (g_driveTeam < 0) g_driveTeam = 0;      // he belongs to the Scouts' side: the Titans fight him, his squad does not
+    g_savedTeam = -1; g_wpn = 0; g_roarAsk = 0; g_aimTgt = nullptr; if (g_driveTeam < 0) g_driveTeam = 0;      // he belongs to the Scouts' side: the Titans fight him, his squad does not
     if (g_driveTeam >= 0) g_savedTeam = SetTeam(eren->b, g_driveTeam);
     g_follow = eren->b;
     LocoStart((int)CharType(eren->b));
@@ -3712,7 +3868,7 @@ static void DriveOff() {
 // F10 (or event Local\aot3titan_transform): the Scout becomes the Eren. An Eren (type 741, group 101) is created right next to the Scout, drive mode takes over him
 // (camera, WASD, the Scout pinned to him and frozen) and the Titan keeps no target, so he never attacks. Pressing F10 again reverts: drive mode ends,
 // the Scout is put on the ground in front of the Eren and the Eren is killed (hp 0; if he is still there after 6 s he is moved far away).
-static volatile LONG g_tfBusy = 0, g_autoPreload = 1;
+static volatile LONG g_autoPreload = 1;
 static LONG g_hideDefault = 0;                       // cm below the Titan for the parked Scout (0 = on the ground; script command hide <cm>). Held in the AIR he counts as falling and the game blacks the screen out and respawns him far away (NOTES 43b)
 static int g_scoutTeamSaved = -1;                    // the Scout's team before the transformation (he joins the Titans' team meanwhile, so nothing attacks him)
 static uint8_t* g_plSeen = nullptr;
@@ -3799,10 +3955,10 @@ static void BiteAndWait(uint8_t* sc) {
     if (!clip && !thumb && !g_scene) return; Sleep(clip || thumb ? (DWORD)g_biteAt : 330); StrikeHand(sc); Sleep(400);
     if (thumb && !g_armFrames) Log("bite: this body has another skeleton, no thumb bite");
 }
-static int CooldownLeft() { if (!g_cdUntil) return 0; const LONG d = (LONG)(g_cdUntil - GetTickCount()); return d > 0 ? (int)((d + 999) / 1000) : 0; }
+#include "endurance.inc"
 static void TransformOn() {
     if (g_transformed) return;
-    if (const int left = CooldownLeft()) { char t[64]; _snprintf_s(t, sizeof(t), _TRUNCATE, "Transform again in %d s", left); Card("STILL RECOVERING", t, 0, 0, 1400); return; }
+    if (const int left = g_shift.waitSeconds()) { char t[64]; _snprintf_s(t, sizeof(t), _TRUNCATE, "Transform again in %d s", left); Card("STILL RECOVERING", t, 0, 0, 1400); return; }
     if (InterlockedCompareExchange(&g_tfBusy, 1, 0) != 0) return;
     Log("transform: START");
     { std::vector<Char> v0 = Collect(); const Char* p0 = FindPlayer(v0); if (!p0) { Log("transform: no player found, nothing started"); Card("NOT RIGHT NOW", "Titans can only appear while you are out on a mission", 0, 0, 2500); InterlockedExchange(&g_tfBusy, 0); return; } g_anchorTall = 190.f; g_anchorChar = p0 ? p0->b : nullptr; }
@@ -3851,6 +4007,8 @@ static void TransformOn() {
         g_graceUntil = 0; g_graceScout = nullptr;
         if (g_playerChar) { SetTeam(g_playerChar, 1); g_scoutTeamSaved = 0; }   // the Titans no longer see the Scout as an enemy (the Scout is always team 0 in a normal mission, even if a copy of the mod that was swapped out left him on 1)
         Log("transform: the Scout follows the Titan's trail %ld cm behind, on the ground (hide %ld), his team %d -> 1", (long)g_parkBack, (long)-g_hideDepth, g_scoutTeamSaved);
+        g_shift.enter(BaseOf(CharType(e)) == 700);
+        Log("shifting: %d s of control, %d/%d charges left", g_shift.duration, g_shift.charges, g_shift.capacity);
         InterlockedExchange(&g_transformed, 1); g_hpFor = nullptr; g_hpRevertReq = 0; g_bUntil = 0;
         if (g_roarOn) { const uint32_t rs = RoarState(NativeGroup((int)*(uint16_t*)(e + 0x44))); InterlockedExchange(&g_roarAsk, (LONG)rs); Log(rs ? "transform: he roars as soon as he stands (state %u)" : "transform: no roar found for this form", rs); }
         g_anchorTall = 0.80f * (g_camH > 0.f ? g_camH : 2200.f); g_anchorChar = e;
@@ -3881,7 +4039,7 @@ static void GraceTick(bool now) {
     __try { if (g_graceScout && *(uintptr_t*)(g_graceScout + 0x8d0) == g_base + kRvaComponentVt && (*(uint64_t*)(g_graceScout + 0x90) & 2)) { SetTeam(g_graceScout, g_graceTeam); Log("transform: the Titans see the Scout again"); } } __except (EXCEPTION_EXECUTE_HANDLER) {}
     g_graceScout = nullptr;
 }
-static void TransformOff(bool scene = false) {      // scene: a cutscene or a loading screen takes over - no show, the Scout is left where the game has him, no wait before the next time
+static void TransformOff(bool scene = false, bool knockedOut = false) { // leave the Scout in place during scene cleanup
     if (!g_transformed || InterlockedCompareExchange(&g_tfBusy, 1, 0) != 0) return;
     Log("transform: REVERT");
     g_anchorTall = 0.80f * (g_camH > 0.f ? g_camH : 2200.f); g_anchorChar = g_tfEren;
@@ -3916,9 +4074,10 @@ static void TransformOff(bool scene = false) {      // scene: a cutscene or a lo
         if (ErenAlive(e)) { Log("transform: the Eren is still there after 4 s (despawn refused), moving him far away"); MoveCharTo(e, ex + 500000.f, ey, ez); }
         else Log("transform: the Eren was removed by the game (%.2f s)", (GetTickCount() - t0) / 1000.0);
     }
+    g_nukeBy = nullptr;
     g_tfEren = nullptr; g_hpFor = nullptr; g_bUntil = 0;
     InterlockedExchange(&g_transformed, 0);
-    if (g_cdSec > 0 && !scene) g_cdUntil = (GetTickCount() + (DWORD)g_cdSec * 1000u) | 1u;
+    ShiftLeave(knockedOut || g_hpRevertReq != 0);
     InterlockedExchange(&g_tfBusy, 0);
     Log("transform: back to the Scout");
     if (!scene) { char t[120]; _snprintf_s(t, sizeof(t), _TRUNCATE, "Titan mod: you are the Scout again (%s transforms, %s picks the next form)", g_keyTfN, g_keyNxN); Cue(2, 0, t); }
@@ -3931,7 +4090,7 @@ static bool ReadPos(uint8_t* ch, float* out) {
 volatile LONG g_scrAttack = 0;
 
 // The transformation ends by itself when the Eren is gone (mission restarted, he was removed, he died): the driver stops, the Scout is on the ground where the Eren was.
-static void TransformLost(float lx, float ly, float lz) {
+static void TransformLost(float lx, float ly, float lz, bool scene = false) {
     Log("transform: the Eren is gone (mission over, removed or killed); drive mode off");
     Cue(3, 0, "Titan mod: the Titan form is gone - you are the Scout again");
     uint8_t* sc = g_playerChar;
@@ -3942,9 +4101,10 @@ static void TransformLost(float lx, float ly, float lz) {
     if (sc && g_scoutTeamSaved >= 0) SetTeam(sc, g_scoutTeamSaved);
     g_scoutTeamSaved = -1;
     if (scoutWith) MoveCharTo(sc, lx, ly + 100.f, lz);
+    g_nukeBy = nullptr;
     g_tfEren = nullptr; g_hpFor = nullptr; g_bUntil = 0;
     InterlockedExchange(&g_transformed, 0);
-    if (g_cdSec > 0) g_cdUntil = (GetTickCount() + (DWORD)g_cdSec * 1000u) | 1u;
+    ShiftLeave(!scene || g_hpRevertReq != 0);
 }
 
 // The Scout and the Eren drifted apart (the pin cannot hold: ODM wires, geometry, the game's own out-of-bounds return): give up cleanly, the Scout stays where the game put him.
@@ -3957,8 +4117,10 @@ static void TransformAbort(float dist) {
     if (sc && g_scoutTeamSaved >= 0) SetTeam(sc, g_scoutTeamSaved);
     g_scoutTeamSaved = -1;
     if (e) RequestDespawn(e);
+    g_nukeBy = nullptr;
     g_tfEren = nullptr;
     InterlockedExchange(&g_transformed, 0);
+    ShiftLeave(g_hpRevertReq != 0);
 }
 
 // Called from the worker loop about every 2 s: get the Eren's resources loaded early, so the transformation is instant.
@@ -4088,6 +4250,13 @@ static const char* KeyName(const AtkMove& m) {             // the letter printed
     static char name[26][2]; if (m.key[0] < 'A' || m.key[0] > 'Z' || m.key[1]) return m.key;
     const int v = LayoutVk(m.vk); if (v < 'A' || v > 'Z') return m.key; name[v - 'A'][0] = (char)v; return name[v - 'A'];
 }
+static bool CombatRow(PanelRow* row) {
+    const LONG id = g_combatNotice;
+    if (id <= 0 || id >= (LONG)(sizeof(kCombatText)/sizeof(kCombatText[0])) ||
+        (LONG)(g_noticeUntil - CombatNow()) <= 0) return false;
+    *row = { "HIT", kCombatText[id] };
+    return true;
+}
 static int PanelRows(int type, PanelRow* r, int cap, int fam, int* na) { type = BaseOf(type);       // fam: 0 keyboard, 1 Xbox, 2 PlayStation; *na = how many rows are moves, the rest are the keys every form has (jump, run, change back)
     int n = 0; const FormAtk* f = AtkOf(type); for (int i = 0; f && i < kMoves && f->m[i].vk && n < cap; i++) r[n++] = { fam ? PadName(PadOf(f->m[i].vk), fam) : KeyName(f->m[i]), f->m[i].name };
     *na = n; for (const JumpDef& k : kJump) if (k.type == type && n < cap) { r[n++] = { fam ? PadName(PB_A, fam) : "SPACE", "Jump" }; break; }
@@ -4096,17 +4265,49 @@ static int PanelRows(int type, PanelRow* r, int cap, int fam, int* na) { type = 
 static DWORD WINAPI PanelThread(LPVOID) {
     FxCtx c; c.wnd = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "STATIC", "", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
     int type = 0, lw = 0, lh = 0, hot = -2, fam = 0, la = -1, lx = 0, ly = 0, lcw = 0, lch = 0; bool redrew = true; LONG wpn = 0; float al = 0.f, dim = 1.f; bool shown = false; DWORD act = GetTickCount();      // dim: the panel stays quiet (60 %) while no move was played for a while
+    ShiftHud previous = {};
+    PanelRow feedback = {};
     while (!g_panelQuitReq) {
         PumpMsgs();
         __try {
-            const bool on = g_panelOn && g_transformed && g_drive && GetTickCount() - g_drivenAt < 400 && (g_fxDump || FxGameInFront()); int W, H; POINT org;
+            const ShiftHud hud = ReadShiftHud();
+            const bool driving = hud.form && g_transformed && g_drive && GetTickCount() - g_drivenAt < 400;
+            const bool scout = !hud.form && !g_transformed && !g_tfBusy &&
+                (hud.time || hud.next) && g_lastBattleFrame && GetTickCount() - g_lastBattleFrame < 400;
+            const bool on = g_panelOn && (driving || scout) && (g_fxDump || FxGameInFront());
+            int W, H; POINT org;
             al += on ? 0.12f : -0.25f; al = al > 1.f ? 1.f : al < 0.f ? 0.f : al;
             if (al <= 0.f || !FxTarget(&W, &H, &org)) { if (shown) { ShowWindow(c.wnd, SW_HIDE); shown = false; } Sleep(120); continue; }
-            uint8_t* me = g_driveChar; const int ty = me ? (int)*(uint16_t*)(me + 0x44) : type, ht = (int)g_moveHot;
-            const int fm = (int)g_padUi; const LONG wp = g_wpn; if (ty != type || W != lw || H != lh || ht != hot || fm != fam || wp != wpn) { wpn = wp;
-                act = GetTickCount(); PanelRow r[kMoves + 4]; int na = 0; const int n = PanelRows(ty, r, kMoves + 4, fm, &na); const char* nm = "TITAN"; for (int i = 0; i < (int)(sizeof(kShifters) / sizeof(kShifters[0])); i++) if (kShifters[i].type == ty) nm = kShifters[i].title;
+            const int ty = hud.form, ht = ty ? (int)g_moveHot : -1;
+            const int fm = (int)g_padUi;
+            const LONG wp = g_wpn;
+            PanelRow result = {};
+            if (ty && !CombatRow(&result)) result = {};
+            const bool changed = ty != type || W != lw || H != lh || ht != hot || fm != fam || wp != wpn ||
+                result.key != feedback.key || result.name != feedback.name;
+            if (changed || memcmp(&hud, &previous, sizeof(hud))) {
+                if (changed || (ty && hud.time <= 10)) act = GetTickCount();
+                PanelRow r[kMoves + 8];
+                int na = 0, n = ty ? PanelRows(ty, r, kMoves + 3, fm, &na) : 0;
+                const char* nm = ty ? "TITAN" : "TITAN SHIFT";
+                if (ty) for (const ShifterDef& form : kShifters) if (form.type == ty) nm = form.title;
+                char countdown[16], count[16], next[16], health[16];
+                sprintf_s(countdown, "%02d:%02d", hud.time / 60, hud.time % 60);
+                sprintf_s(count, "%d/%d", hud.charges, hud.capacity);
+                if (hud.health >= 0) {
+                    sprintf_s(health, "%d%%", hud.health);
+                    r[n++] = { "HP", health };
+                }
+                r[n++] = { ty ? "TIME" : "SHIFT", ty || hud.time ? countdown : "Ready" };
+                r[n++] = { "CHARGES", count };
+                if (!ty && hud.next) {
+                    sprintf_s(next, "%02d:%02d", hud.next / 60, hud.next % 60);
+                    r[n++] = { "NEXT", next };
+                }
+                if (result.key) r[n++] = result;
                 PanelLay L; PanelLayout(H, nm, r, na, n - na, L); if (!FxDib(c, L.w, L.h)) { Sleep(500); continue; }
-                PanelDraw(c, L, nm, r, na, n - na, ht); if (g_fxDump && (ty != type || fm != fam)) FxWriteBmp(c, 80 + ty / 10 % 10); type = ty; lw = W; lh = H; hot = ht; fam = fm; redrew = true;
+                PanelDraw(c, L, nm, r, na, n - na, ht); if (g_fxDump && (ty != type || fm != fam)) FxWriteBmp(c, 80 + ty / 10 % 10);
+                type = ty; lw = W; lh = H; hot = ht; fam = fm; wpn = wp; previous = hud; feedback = result; redrew = true;
             }
             dim += ((GetTickCount() - act > 9000 ? 0.6f : 1.f) - dim) * 0.08f; BLENDFUNCTION bf = { AC_SRC_OVER, 0, (BYTE)(255.f * al * dim), AC_SRC_ALPHA }; POINT dst = { org.x + (int)(W * 0.992f) - c.w, org.y + (int)(H * 0.975f) - c.h }, src = { 0, 0 }; SIZE sz = { c.w, c.h };
             { const int a8 = bf.SourceConstantAlpha; if (shown && !redrew && a8 == la && dst.x == lx && dst.y == ly && c.w == lcw && c.h == lch) { Sleep(40); continue; } la = a8; lx = dst.x; ly = dst.y; lcw = c.w; lch = c.h; redrew = false; }      // nothing changed: the window is not handed to the compositor again
@@ -4675,7 +4876,7 @@ static void BeginStep(const Step& s) {
     else if (!_stricmp(s.op, "hp")) { g_hpOn = s.a != 0.f; Log("hp: %s", g_hpOn ? "damage counts" : "the form cannot be hurt"); }
     else if (!_stricmp(s.op, "armor")) { g_hpArmor = (std::min)(50.f, (std::max)(0.2f, s.a)); Log("hp: toughness %.1f", g_hpArmor); }
     else if (!_stricmp(s.op, "regen")) { g_hpRegen = (std::min)(0.2f, (std::max)(0.f, s.a / 100.f)); Log("hp: healing %.1f %% a second", g_hpRegen * 100.f); }
-    else if (!_stricmp(s.op, "cooldown")) { g_cdSec = (LONG)(std::min)(120.f, (std::max)(0.f, s.a)); g_cdUntil = 0; Log("cooldown: %ld s between transformations", (long)g_cdSec); }
+    else if (!_stricmp(s.op, "cooldown")) { g_shift.normal = (int)(std::min)(3600.f, (std::max)(0.f, s.a)); g_shift.recovery = 0; Log("cooldown: %d s between transformations", g_shift.normal); }
     else if (!_stricmp(s.op, "god")) { g_erenGod = s.a != 0.f; Log("Eren god mode %s", g_erenGod ? "ON" : "OFF"); }
     else if (!_stricmp(s.op, "transform")) { if (s.a != 0.f) TransformOn(); else TransformOff(); }
     else if (!_stricmp(s.op, "autopreload")) { g_autoPreload = s.a != 0.f; Log("auto preload: %s", g_autoPreload ? "ON" : "OFF"); }
@@ -4747,6 +4948,18 @@ static bool HookSitesOriginal() {
 static int KeyFromName(const char* s, int def, char* name) {
     while (*s == ' ') s++; if ((s[0] == 'F' || s[0] == 'f') && s[1] >= '1' && s[1] <= '9') { const int n = atoi(s + 1); if (n >= 1 && n <= 12) { _snprintf_s(name, 8, _TRUNCATE, "F%d", n); return VK_F1 + n - 1; } } return def;
 }
+static void ResilienceLoad(const char* ini) {
+    const Resilience::Rules def = {};
+    Resilience::Rules& r = g_resilienceRules;
+    r.staggerPercent = ModSetting("Resilience", "StaggerPercent", def.staggerPercent, 1, 100, ini);
+    r.armoredStaggerMultiplier = ModSetting("Resilience", "ArmoredStaggerMultiplier", def.armoredStaggerMultiplier, 1, 10, ini);
+    r.armoredDamagePercent = ModSetting("Resilience", "ArmoredDamagePercent", def.armoredDamagePercent, 1, 100, ini);
+    r.colossalDamagePercent = ModSetting("Resilience", "ColossalDamagePercent", def.colossalDamagePercent, 1, 100, ini);
+    r.colossalHeavyPercent = ModSetting("Resilience", "ColossalHeavyPercent", def.colossalHeavyPercent, 1, 100, ini);
+    r.colossalAttackers = ModSetting("Resilience", "ColossalAttackers", def.colossalAttackers, 2, 8, ini);
+    r.colossalGroupSeconds = ModSetting("Resilience", "ColossalGroupSeconds", def.colossalGroupSeconds, 1, 20, ini);
+    r.colossalHitPercent = ModSetting("Resilience", "ColossalHitPercent", def.colossalHitPercent, 1, 100, ini);
+}
 static void SettingsLoad() {
     char ini[MAX_PATH + 40]; strcpy_s(ini, DataPath("TitanShift.ini"));
     if (GetFileAttributesA(ini) == INVALID_FILE_ATTRIBUTES) {
@@ -4756,7 +4969,6 @@ static void SettingsLoad() {
             "; Titan health: Titans really hurt the form you play. At 0 it gives out and you are the Scout again. With 0 the form cannot be hurt.\r\nHealth=1\r\n"
             "; How much tougher the form is than the game's own numbers: 1 = the game's own damage, 4 = a quarter of it\r\nToughness=4\r\n"
             "; Health back per second (percent of full) after 6 seconds without a hit; 0 = none\r\nRegen=1.2\r\n"
-            "; Seconds before you can transform again after changing back; 0 = no wait\r\nCooldown=8\r\n"
             "; How long the Attack Titan's Berserk move lasts, in seconds\r\nBerserkSeconds=25\r\n"
             "; What is shown\r\nPanel=1\r\nDamageNumbers=1\r\n"
             "; What happens (ArrivalRoar: he roars by himself when he has come, with the black bars; 0 = you can move at once.\r\n; CameraShake=0: no shaking at all. StepShake=1: the picture also shakes at every step you take)\r\nHandBite=1\r\nCameraScene=1\r\nArrivalRoar=0\r\nCameraShake=1\r\nStepShake=0\r\nBodyStays=1\r\n"
@@ -4768,21 +4980,18 @@ static void SettingsLoad() {
     auto S = [&](const char* k, const char* d, char* o) { char b[32] = ""; GetPrivateProfileStringA("TitanShift", k, d, b, sizeof(b), ini); strcpy_s(o, 32, b); return o; };
     char kb[32];
     g_keyTf = KeyFromName(S("KeyTransform", "F10", kb), VK_F10, g_keyTfN); g_keyNx = KeyFromName(S("KeyNext", "F11", kb), VK_F11, g_keyNxN); if (g_keyNx == g_keyTf) { g_keyTf = VK_F10; g_keyNx = VK_F11; strcpy_s(g_keyTfN, "F10"); strcpy_s(g_keyNxN, "F11"); }
-    g_hpOn = I("Health", 1) != 0; g_hpArmor = (std::min)(50.f, (std::max)(0.2f, F("Toughness", 4.f))); g_hpRegen = (std::min)(0.2f, (std::max)(0.f, F("Regen", 1.2f) / 100.f)); g_cdSec = (std::min)(120, (std::max)(0, I("Cooldown", 8))); g_bSec = (std::min)(120, (std::max)(5, I("BerserkSeconds", 25)));
+    g_hpOn = I("Health", 1) != 0; g_hpArmor = (std::min)(50.f, (std::max)(0.2f, F("Toughness", 4.f))); g_hpRegen = (std::min)(0.2f, (std::max)(0.f, F("Regen", 1.2f) / 100.f)); g_bSec = (std::min)(120, (std::max)(5, I("BerserkSeconds", 25)));
+    ResilienceLoad(ini);
     g_panelOn = I("Panel", 1) != 0; g_dmgOn = I("DamageNumbers", 1) != 0;
-    g_thumb = I("HandBite", 1) != 0; g_sceneOn = I("CameraScene", 1) != 0; g_roarOn = I("ArrivalRoar", 0) != 0; g_shakeOn = I("CameraShake", 1) != 0; g_stepShake = I("StepShake", 0) != 0; g_corpseOn = I("BodyStays", 1) != 0; g_plain = I("PlainTransform", 0) != 0;
-    {   char tmp[8] = ""; GetPrivateProfileStringA("TitanShift", "BlowsToKill", "", tmp, sizeof(tmp), ini);          // an ini from an older version: the new keys are added with their defaults and a line of explanation
-        if (!tmp[0]) {
-            static const char* more = "\r\n; Added in 1.1.1. BlowsToKill: how many separate blows bring a Titan down (1 = one blow, as before; 3 = three). AttackReach: how far your blows reach, in percent (100 = as before, 60 = shorter).\r\n; PanelSize: the size of the key list and of the name card, in percent (100 = as before, 130 = bigger).\r\nBlowsToKill=1\r\nAttackReach=100\r\nPanelSize=100\r\n";
-            FILE* f = nullptr; if (!fopen_s(&f, ini, "ab") && f) { fputs(more, f); fclose(f); Log("settings: added BlowsToKill, AttackReach and PanelSize to %s", ini); }
-        } }
-    {   char tmp[8] = ""; GetPrivateProfileStringA("TitanShift", "PlainTransform", "", tmp, sizeof(tmp), ini);
-        if (!tmp[0]) {
-            FILE* f = nullptr; if (!fopen_s(&f, ini, "ab") && f) { fputs("\r\n; Added in 1.1.3. PlainTransform=1: a plain transformation without lightning, blast or bite - try it if the game freezes or closes when you transform\r\nPlainTransform=0\r\n", f); fclose(f); Log("settings: added PlainTransform to %s", ini); }
-        } }
-    g_blowsToKill = (std::min)(10, (std::max)(1, I("BlowsToKill", 1))); g_atkReach = (std::min)(150, (std::max)(30, I("AttackReach", 100))) / 100.f; g_uiScale = (std::min)(200, (std::max)(60, I("PanelSize", 100))) / 100.f;
-    Log("settings: keys %s / %s, health %s (toughness %.1f, healing %.1f %% a second), cooldown %ld s, panel %ld, numbers %ld, bite %ld, scene %ld, arrival roar %ld, shake %ld, body stays %ld, blows to kill %ld, reach %.0f %%, panel size %.0f %%",
-        g_keyTfN, g_keyNxN, g_hpOn ? "on" : "off", g_hpArmor, g_hpRegen * 100.f, (long)g_cdSec, (long)g_panelOn, (long)g_dmgOn, (long)g_thumb, (long)g_sceneOn, (long)g_roarOn, (long)g_shakeOn, (long)g_corpseOn, (long)g_blowsToKill, g_atkReach * 100.f, g_uiScale * 100.f);
+    g_thumb = I("HandBite", 1) != 0; g_sceneOn = I("CameraScene", 1) != 0; g_roarOn = I("ArrivalRoar", 0) != 0; g_shakeOn = I("CameraShake", 1) != 0; g_stepShake = I("StepShake", 0) != 0; g_corpseOn = I("BodyStays", 1) != 0;
+    // Old copies can still have BlowsToKill. Leave it intact for rollback.
+    g_atkReach = ModSetting("TitanShift", "AttackReach", 100, 30, 150, ini) / 100.f;
+    g_uiScale = ModSetting("TitanShift", "PanelSize", 100, 60, 200, ini) / 100.f;
+    g_plain = ModSetting("TitanShift", "PlainTransform", 0, 0, 1, ini);
+    CombatLoad(ini);
+    ShiftLoad(ini);
+    Log("settings: keys %s / %s, health %s (toughness %.1f, healing %.1f %% a second), cooldown %ld s, panel %ld, numbers %ld, bite %ld, scene %ld, arrival roar %ld, shake %ld, body stays %ld, reach %.0f %%, panel size %.0f %%",
+        g_keyTfN, g_keyNxN, g_hpOn ? "on" : "off", g_hpArmor, g_hpRegen * 100.f, (long)g_shift.normal, (long)g_panelOn, (long)g_dmgOn, (long)g_thumb, (long)g_sceneOn, (long)g_roarOn, (long)g_shakeOn, (long)g_corpseOn, g_atkReach * 100.f, g_uiScale * 100.f);
 }
 #include "hang.inc"
 static DWORD WINAPI Worker(LPVOID) {
@@ -4829,6 +5038,7 @@ static DWORD WINAPI Worker(LPVOID) {
     DWORD lastStatus = 0, lastAuto = 0;
     LONG lastFrames = -1, ringPrinted = 0;
     for (;;) {
+        ShiftTick();
         bool focus = GameHasFocus();
         bool f6 = kDevTools && focus && (GetAsyncKeyState(VK_F6) & 0x8000);
         bool f7 = kDevTools && focus && (GetAsyncKeyState(VK_F7) & 0x8000);
@@ -4842,18 +5052,29 @@ static DWORD WINAPI Worker(LPVOID) {
         if (f11 && !was11) SelectShifter((GetAsyncKeyState(VK_SHIFT) & 0x8000) ? "prev" : "next");
         if (g_cardWait && g_preloadOk) {
             g_cardWait = 0;
-            _snprintf_s(g_hintBuf, sizeof(g_hintBuf), _TRUNCATE, "Press %s to transform", g_padUi ? PadShiftName(g_padUi) : g_keyTfN);
+            if (const int left = g_shift.waitSeconds())
+                _snprintf_s(g_hintBuf, sizeof(g_hintBuf), _TRUNCATE, "Transform again in %d s", left);
+            else _snprintf_s(g_hintBuf, sizeof(g_hintBuf), _TRUNCATE, "Press %s to transform", g_padUi ? PadShiftName(g_padUi) : g_keyTfN);
             const int count = (int)(sizeof(kShifters) / sizeof(kShifters[0]));
             for (int i = 0; i < count; i++) if (kShifters[i].type == (g_shifterType ? g_shifterType : 741))
                 Card(kShifters[i].title, g_hintBuf, i, count, 2200);
         }
-        if (padShift || (f10 && !was10) || WaitForSingleObject(evTrans, 0) == WAIT_OBJECT_0) { if (g_transformed) TransformOff(); else TransformOn(); }
+        const bool shiftPressed = padShift || (f10 && !was10) || WaitForSingleObject(evTrans, 0) == WAIT_OBJECT_0;
         if (g_sceneCut && g_transformed && !g_tfBusy) {
             const LONG why = InterlockedExchange(&g_sceneCut, 0);
             Log("transform: %s - changing back so the game can carry on", why == 1 ? "the screen went black (a scene or a respawn)" : "the game is loading or starting a scene");
-            if (ErenPresent(g_tfEren)) TransformOff(true); else TransformLost(0.f, 0.f, 0.f);
-        } else if (g_sceneCut && !g_transformed) g_sceneCut = 0;
-        if (g_hpRevertReq && g_transformed && !g_tfBusy) { g_hpRevertReq = 0; Card("OUT OF STRENGTH", "The Titan form gives out", 0, 0, 2800); TransformOff(); } else if (g_hpRevertReq && !g_transformed) g_hpRevertReq = 0;
+            if (ErenPresent(g_tfEren)) TransformOff(true); else TransformLost(0.f, 0.f, 0.f, true);
+        } else if (g_hpRevertReq && g_transformed && !g_tfBusy) {
+            Card("OUT OF STRENGTH", "The Titan form gives out", 0, 0, 2800);
+            TransformOff(false, true);
+        } else if (g_transformed && g_shift.shifted && !g_shift.remaining && !g_tfBusy) {
+            Card("TIME UP", "Returning to Scout form", 0, 0, 1800);
+            TransformOff();
+        } else if (shiftPressed) {
+            if (g_transformed) TransformOff();
+            else TransformOn();
+        }
+        if (!g_transformed) { g_sceneCut = 0; g_hpRevertReq = 0; }
         if (g_transformed && !g_tfBusy) {
             static float lastPos[3] = { 0, 0, 0 };
             static DWORD deadSince = 0;
@@ -4884,7 +5105,7 @@ static DWORD WINAPI Worker(LPVOID) {
         if ((f9 && !was9) || WaitForSingleObject(evDrive, 0) == WAIT_OBJECT_0) { if (g_drive) DriveOff(); else DriveOn(); }
         if (WaitForSingleObject(evScript, 0) == WAIT_OBJECT_0) StartScript();
         if (WaitForSingleObject(evState, 0) == WAIT_OBJECT_0) LogState("event");
-        TickScript(); HitLog(); FeetFlush();
+        TickScript(); HitLog(); CombatFlush(); FeetFlush();
         GraceTick(false); BerserkTick();
         if (g_drive && GetTickCount() - lastStatus > 3000) {
             lastStatus = GetTickCount();
