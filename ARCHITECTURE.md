@@ -28,7 +28,15 @@ Titan as a real game character and drives it with the game's controller, motion,
 | `eff.inc`, `snd.inc` | Starting the game's own effects and sounds |
 | `blood.inc` | Damage numbers |
 | `corpse.inc` | The Titan body left behind |
-| `pad.inc` | Controllers |
+| `pad.inc`, `padinput.h` | Controller polling, the four-button Xbox combination and suppression of carried actions |
+| `transfer.h`, `actors.inc`, `entry.inc`, `handoff.inc` | Actor identity, delayed actions, Scout and Titan samples, ground placement and control transfer |
+| `formload.h`, `formload.inc` | Form readiness, queued shift expiry and asynchronous preload |
+| `scout.inc`, `visibility.inc` | Health and visibility of the parked Scout |
+| `world.inc` | Shared animation bank detection and optional counts of active enemies |
+| `combat.h`, `contact.h`, `combat.inc` | Move power, measured contact, part damage, nape rules and angle feedback |
+| `resilience.h`, `reaction.inc` | Stagger, player resistance, ordinary enemy injuries and pursuit |
+| `endurance.h`, `endurance.inc` | Gameplay clock, charges, cooldowns, settings migration and HUD snapshot |
+| `travel.h`, `travel.inc` | Optional Windows loader scheduling trial and comparison timings |
 | `fx.inc` | Name card and move list |
 | `blackwatch.inc` | Changes back if a cutscene or mission change leaves the screen black |
 | `hang.inc` | Records where the game froze; falls back to a plain transformation |
@@ -41,6 +49,22 @@ hooking, gates, kill credit, fault guard, virtual controller, attacks, locomotio
 transformation, panel, test script, screenshots, worker, settings.
 
 ## Test programs (outside the game)
+
+The combat branch has ten standalone C++14 tests. From a Visual Studio x64 Developer PowerShell in the repository root, compile each with assertions enabled. The command below writes executables to your temporary directory.
+
+```powershell
+foreach ($name in 'combat','contact','endurance','resilience','padinput','transfer','travel','bridge','loader','handoff') {
+    $dest = Join-Path $env:TEMP "titan-shift-$name"
+    cl.exe /nologo /EHsc /std:c++14 /W3 "test\$name.cpp" "/Fo$dest.obj" "/Fe$dest.exe"
+    if ($LASTEXITCODE -ne 0) { throw "Build failed for $name" }
+    & "$dest.exe"
+    if ($LASTEXITCODE -ne 0) { throw "Test failed for $name" }
+}
+```
+
+The bridge, loader and handoff tests use synthetic actors, game clocks and API stand-ins. They exercise the same included source as the mod. They cannot establish the behavior of a particular game build, the presence of a mission event or a real improvement in load times.
+
+### Other development utilities
 
 - `test/uitest.cmd`, then `uitest.exe <picture height> <out folder>`: draws the name card and move list.
 - `test/build.cmd` builds `vfxtest.exe`: draws the transformation light on a picture.

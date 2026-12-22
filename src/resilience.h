@@ -4,6 +4,63 @@
 // All durations use active gameplay milliseconds. Pressure uses percent of the unarmored
 // health gauge, so changing Toughness changes survivability independently of stagger.
 namespace Resilience {
+// Group 101 can also be used by a shifter missing its own animations.
+// 696 is the Young Colossus. Scripted gauges and configured exceptions belong
+// to the game's AI even when the actor has an ordinary Titan's motion group.
+inline bool OrdinaryTitan(uint16_t type, uint16_t group, bool scriptedGauge, bool listed) {
+    return type >= 400 && type < 700 && type != 696 && group == 101 && !scriptedGauge && !listed;
+}
+
+struct Pursuit {
+    enum class Focus { Idle, Form, Other };
+    enum class Action { None, Request, Release };
+
+    float homeX, homeZ;
+    uint32_t asked;
+    bool tried, anchored, assigned;
+
+    // Anchor only an accepted request. Keep that first position through a
+    // stagger or lost target so repeated requests cannot move the leash.
+    void confirm(bool accepted, const float* enemy) {
+        assigned = accepted;
+        if (accepted && !anchored) {
+            anchored = true;
+            homeX = enemy[0];
+            homeZ = enemy[2];
+        }
+    }
+
+    // Coordinates and the configured radius are in cm. A null player ends
+    // assisted pursuit, including when the player has already changed back.
+    Action update(uint32_t now, Focus focus, float radius, const float* enemy, const float* player) {
+        if (focus != Focus::Form) assigned = false;
+        if (!assigned && focus != Focus::Idle) return Action::None;
+        const float reach = assigned ? radius * 1.5f : radius;
+        const float height = assigned ? 3750.f : 2500.f;
+        bool close = player && radius > 0.f;
+        if (close) {
+            const float dx = player[0] - enemy[0], dz = player[2] - enemy[2];
+            const float dy = player[1] - enemy[1];
+            close = dx*dx + dz*dz <= reach*reach && dy > -height && dy < height;
+            if (anchored) {
+                const float px = player[0] - homeX, pz = player[2] - homeZ;
+                const float ex = enemy[0] - homeX, ez = enemy[2] - homeZ;
+                close = close && px*px + pz*pz <= reach*reach && ex*ex + ez*ez <= radius*radius;
+            }
+        }
+        if (assigned) {
+            if (close) return Action::None;
+            assigned = false;
+            asked = now;
+            return Action::Release;
+        }
+        if (!close || (tried && now - asked < 1500u)) return Action::None;
+        tried = true;
+        asked = now;
+        return Action::Request;
+    }
+};
+
 struct Rules {
     int staggerPercent = 15;
     int armoredStaggerMultiplier = 3;

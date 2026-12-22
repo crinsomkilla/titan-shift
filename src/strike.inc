@@ -57,7 +57,7 @@ static void NukeTick(uint8_t* me) {                            // every frame of
                 uint8_t* c = *(uint8_t**)(l + 8 * i);
                 CombatTarget target;
                 if (c == me || !EnemyTarget(c, target)) continue;
-                const CombatBlow blast = {g_blastId, Combat::Blast, Combat::Body, 3, true,
+                const CombatBlow blast = {g_blastId, Combat::Blast, Combat::Body, 3, 700,
                     {g_nukeP[0], g_nukeP[1], g_nukeP[2]}, {}, r, {}};
                 const Combat::Point delta = CombatPosition(c)-blast.origin;
                 if (delta.x*delta.x + delta.z*delta.z < r*r && CombatHit(target,blast)) ++g_nukeN;

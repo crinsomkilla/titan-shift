@@ -22,7 +22,10 @@ struct BattleClock {
 };
 
 struct ShiftBudget {
-    int duration = 30, capacity = 2, recharge = 60;
+    static int durationSetting(int saved, int version) {
+        return version < 2 && saved == 30 ? 90 : saved;
+    }
+    int duration = 90, capacity = 2, recharge = 60;
     int normal = 30, knockout = 60, colossal = 90, colossalKnockout = 120;
 
     int charges = 2;

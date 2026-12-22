@@ -1,10 +1,14 @@
-# Titan Shift: play as the shifters
+# Titan Shift Combat v2 for Windows PC
 
 A mod for A.O.T. 3 / Attack on Titan 3 that lets you transform into the Titan shifters, with their own moves,
 animations, camera scene and lightning. It is now open source.
 
-**Combat overhaul playtest** — Read the [build, rollback, and combat guide](COMBAT.md) for this branch.
-Use LS + RS + LB + RB to shift. The original Nexus download below is the upstream version.
+**[Download the combat branch source](https://github.com/crinsomkilla/titan-shift/archive/refs/heads/combat-overhaul.zip)** · **[Install, playtest and roll back](COMBAT.md)**
+
+Use **LS + RS + LB + RB** together on an Xbox controller connected to your PC. F10 also works.
+This playtest adds moving shifts, 90 seconds of active time, distinct attacks and a rear nape
+contact check. It includes an optional [mission and fast-travel timing test](COMBAT.md#test-mission-and-fast-travel-loading).
+The changes still need testing in A.O.T. 3. The Nexus link below is the upstream release.
 
 **Upstream release**
 https://www.nexusmods.com/attackontitan3/mods/24

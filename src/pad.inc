@@ -2,12 +2,18 @@
 // DirectInput and a mapping function per product id. FUN_140bb2f20 reads one controller; the hook takes a copy right behind it and, while the player is a Titan, blanks what would move the Scout.
 // Object: +0x10 DirectInput device (0 = XInput), +0x28 product id (low word 054c = Sony), +0x15c connected, sticks (int, -128..127, up = negative): +0x160 left x, +0x164 left y, +0x168 right x, +0x174 right y,
 // bytes from +0x190: X/square, Y/triangle, A/cross, B/circle, LB, RB, LT, RT, L3, R3, back, start; +0x1a5: up, right, down, left. +0x288 XInput slot, +0x28c / +0x28e motor speeds, +0x2a0 mapping function.
-enum : uint32_t { PB_X = 1, PB_Y = 2, PB_A = 4, PB_B = 8, PB_LB = 16, PB_RB = 32, PB_LT = 64, PB_RT = 128, PB_L3 = 256, PB_R3 = 512, PB_BACK = 1024, PB_START = 2048, PB_UP = 1u << 12, PB_RIGHT = 1u << 13, PB_DOWN = 1u << 14, PB_LEFT = 1u << 15 };
-struct PadIn { float lx, ly; uint32_t b; DWORD t; int fam; };        // fam 1 Xbox, 2 PlayStation
+#include "padinput.h"
+struct PadIn { float lx, ly; uint32_t b; int fam; };        // fam 1 Xbox, 2 PlayStation
+static PadInput g_padInput;
 static PadIn g_pad = {}; static void* volatile g_padOf = nullptr; static volatile LONG g_padEdge = 0, g_padUi = 0, g_padOn = 1, g_padSim = 0, g_padPolls = 0, g_padShut = 0;      // g_padUi: family of the last used device, 0 = keyboard
 static bool OdmShut(); static bool GameHasFocus();
-static bool PadLive() { return g_padOn && g_pad.fam && GetTickCount() - g_pad.t < 300 && (g_padSim || GameHasFocus()); }
-static uint32_t PadDown() { return PadLive() ? g_pad.b : 0u; }
+static bool PadEnabled() { return g_padOn && (g_padSim || GameHasFocus()); }
+static bool PadLive() { return PadEnabled() && g_padInput.live(GetTickCount()); }
+static uint32_t PadDown() { return !g_tfBusy && PadEnabled() ? g_padInput.buttons(GetTickCount()) : 0u; }
+static bool PadConsumeShift() {
+    const bool enabled = !g_tfBusy && !g_sceneCut && PadEnabled();
+    return g_padInput.consume(GetTickCount(), enabled);
+}
 static uint32_t PadOf(int vk) {                                       // which button does the job of this key while he is a Titan
     switch (vk) { case VK_LBUTTON: return PB_X; case VK_RBUTTON: return PB_Y; case 'Q': return PB_LB; case 'E': return PB_RB; case 'R': return PB_B; case 'F': return PB_RT; case 'C': return PB_DOWN; case 'X': return PB_UP; case VK_SPACE: return PB_A; case '1': return PB_LEFT; case '2': return PB_RIGHT;
         case '3': return PB_LT | PB_X; case '4': return PB_LT | PB_Y; case '5': return PB_LT | PB_B; case '6': return PB_LT | PB_LB; case '7': return PB_LT | PB_RB; case '8': return PB_LT | PB_RT; case '9': return PB_LT | PB_UP; case '0': return PB_LT | PB_DOWN; } return 0;
@@ -22,11 +28,6 @@ static const char* PadName(uint32_t b, int fam) {                     // \1 .. \
 // up = negative) +0x248 +0x24c left, +0x250 +0x25c right, worked out again as floats at +0x3e8.. and +0x408..; 16 button bytes at +0x278, how long each has been held / let go at +0x368 and one update earlier at +0x3a8.
 static const uint32_t kPadBit[16] = { PB_BACK, PB_START, PB_UP, PB_DOWN, PB_LEFT, PB_RIGHT, PB_Y, PB_A, PB_X, PB_B, PB_LB, PB_RB, PB_LT, PB_RT, PB_L3, PB_R3 };
 static void PadBlank(uint8_t* p, uint32_t mask) { for (int i = 0; i < 16; i++) if (kPadBit[i] & mask) { p[0x278 + i] = 0; *(float*)(p + 0x368 + i * 4) = -3.4028235e38f; *(float*)(p + 0x3a8 + i * 4) = -3.4028235e38f; } }
-static const uint32_t kPadShiftEdge = 1u << 16; // above the 16 physical button bits
-static bool PadShiftDown(uint32_t b, int fam) {
-    const uint32_t mask = PB_L3 | PB_R3 | (fam == 2 ? 0u : PB_LB | PB_RB);
-    return (b & mask) == mask;
-}
 static const char* PadShiftName(int fam) { return fam == 2 ? "L3+R3" : "LS+RS+LB+RB"; }
 // Delay a soldier's L3 while it might become a shift or a Titan selection (L3 + D-pad left/right).
 // Pass an Xbox two-stick press straight through and don't replay L3 on release.
@@ -35,7 +36,7 @@ static void PadL3(uint8_t* p, uint32_t b) {
     if (b & PB_L3) {
         if (!g_l3Held) { g_l3Held = true; g_l3Chord = false; g_l3Passed = false; g_l3Time = 0.f; }
         g_l3Time += g_padDt;
-        if (PadShiftDown(b, g_pad.fam) || (b & (PB_LEFT | PB_RIGHT))) g_l3Chord = true;
+        if (b & (PB_LEFT | PB_RIGHT)) g_l3Chord = true;
         if (g_l3Chord) PadBlank(p, PB_L3 | PB_LEFT | PB_RIGHT);
         else if ((b & PB_R3) || g_l3Time >= 0.5f) g_l3Passed = true;
         else if (!g_l3Passed) PadBlank(p, PB_L3);
@@ -49,23 +50,44 @@ static void PadL3(uint8_t* p, uint32_t b) {
         *(float*)(p + 0x3a8 + i * 4) = g_l3Tap == 2 ? -3.4028235e38f : g_l3Tap == 1 ? 0.f : d;
     }
 }
+static volatile LONG g_padGeneration = 0;
+static void PadForget() {
+    InterlockedIncrement(&g_padGeneration);
+    g_padInput.disconnect();
+    g_padOf = nullptr;
+    g_pad = {};
+    g_l3Held = false;
+    g_l3Tap = 0;
+    InterlockedExchange(&g_padEdge, 0);
+}
 static void PadTake(uint8_t* p) {                                     // right after the game has read this controller
-    g_padPolls++; if (!p[0x360]) { if (g_padOf == p) { g_padOf = nullptr; g_pad.b = 0; g_pad.lx = g_pad.ly = 0.f; } return; }
+    g_padPolls++; if (!p[0x360]) { if (g_padOf == p) PadForget(); return; }
     uint32_t b = 0; for (int i = 0; i < 16; i++) if (p[0x278 + i]) b |= kPadBit[i];
     const float x = (std::max)(-1.f, (std::min)(1.f, *(int*)(p + 0x248) / 122.f)), y = (std::max)(-1.f, (std::min)(1.f, -*(int*)(p + 0x24c) / 122.f)); const bool busy = b || x * x + y * y > 0.09f;
-    if (busy && g_padOf != p) { g_padOf = p; g_pad.b = 0; static int told = 0; if (told++ < 6) Log("pad: controller in use, kind %d (0 Xbox, 1 PlayStation, 2 Steam)", (int)p[0x128]); }
+    const int fam = p[0x128] == 1 ? 2 : 1;
+    // Track an idle first poll so a quick first press can be distinguished
+    // from reconnecting with the entire chord already held.
+    if (!g_padOf || (busy && g_padOf != p) || (g_padOf == p && g_pad.fam != fam)) {
+        PadForget();
+        g_padOf = p;
+        static int told = 0; if (told++ < 6) CombatLog("pad: controller in use, kind %d (0 Xbox, 1 PlayStation, 2 Steam)", (int)p[0x128]);
+    }
+    uint32_t claimed = 0;
     if (g_padOf == p) {
-        uint32_t fresh = b & ~g_pad.b;
-        const int fam = p[0x128] == 1 ? 2 : 1;
-        // Detect the complete combination in one poll, regardless of which button came last.
-        if (PadShiftDown(b, fam) && !PadShiftDown(g_pad.b, fam)) fresh |= kPadShiftEdge;
-        g_pad.lx = x; g_pad.ly = y; g_pad.b = b; g_pad.fam = fam; g_pad.t = GetTickCount(); if (busy) g_padUi = g_pad.fam;
-        if (fresh) InterlockedOr(&g_padEdge, (LONG)fresh);
+        const bool enabled = PadEnabled(), changing = g_tfBusy || g_sceneCut;
+        const uint32_t fresh = b & ~g_pad.b & (PB_LEFT | PB_RIGHT);
+        g_pad.lx = x; g_pad.ly = y; g_pad.b = b; g_pad.fam = fam; if (busy) g_padUi = fam;
+        claimed = g_padInput.poll(GetTickCount(), b, fam, enabled, changing);
+        if (!enabled || changing || claimed) InterlockedExchange(&g_padEdge, 0);
+        else if (fresh) InterlockedOr(&g_padEdge, (LONG)fresh);
+        if (!enabled) { g_l3Held = false; g_l3Tap = 0; return; }
     }
     if (!g_padOn) return;
-    if (OdmShut()) { PadBlank(p, ~(uint32_t)(PB_BACK | PB_START)); *(int*)(p + 0x248) = *(int*)(p + 0x24c) = 0; memset(p + 0x3e8, 0, 16); memset(p + 0x408, 0, 16); *(float*)(p + 0x358) = *(float*)(p + 0x35c) = 0.f; *(float*)(p + 0x428) = *(float*)(p + 0x42c) = -3.4028235e38f; g_padShut++; }      // menu buttons and the right stick (camera) stay
+    const bool shut = OdmShut();
+    if (shut) { PadBlank(p, ~(uint32_t)(PB_BACK | PB_START)); *(int*)(p + 0x248) = *(int*)(p + 0x24c) = 0; memset(p + 0x3e8, 0, 16); memset(p + 0x408, 0, 16); *(float*)(p + 0x358) = *(float*)(p + 0x35c) = 0.f; *(float*)(p + 0x428) = *(float*)(p + 0x42c) = -3.4028235e38f; g_padShut++; }      // menu buttons and the right stick (camera) stay
+    else if (claimed) PadBlank(p, claimed);
     else if (g_padOf == p) PadL3(p, b);                // only the controller in use, so a second idle one does not look like a release
-    if (OdmShut()) { g_l3Held = false; g_l3Tap = 0; }
+    if (shut || claimed) { g_l3Held = false; g_l3Tap = 0; }
 }
 static float FormH(); static uint8_t* volatile g_rumbled = nullptr;
 static void PadFake(uint8_t* p);

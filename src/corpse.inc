@@ -1,6 +1,6 @@
 // The body the player leaves behind when he changes back (NOTES 59). It goes down the game's own way - every form's motion bank has death states, reached through transition category 29 - lies there
 // steaming and fades away slowly; only then it is taken away. All of it runs inside the body's own update, on the game's thread, and stands still while the game is paused.
-struct Corpse { uint8_t* volatile ch; uint16_t type; int group, nDead, nFx; uint32_t dead[16]; float H, age, down, fx, al; bool killed, told; DWORD seen; uint32_t first; };
+struct Corpse { uint8_t* volatile ch; Transfer::Actor identity; uint16_t type; int group, nDead, nFx; uint32_t dead[16]; float H, age, down, fx, al; bool killed, told; DWORD seen; uint32_t first; };
 static Corpse g_corpse[3]; static volatile LONG g_corpseOn = 1, g_corpseLie = 4500, g_corpseFade = 6000, g_corpsePick = 0;      // ms he lies there, ms he takes to fade, clip to prefer (0 = automatic)
 static bool IsCorpse(const uint8_t* c) { if (c) for (const Corpse& k : g_corpse) if (k.ch == c) return true; return false; }
 static void CorpseForget() { for (Corpse& k : g_corpse) k.ch = nullptr; }                // a new mission: the old bodies are gone with the old one
@@ -29,11 +29,11 @@ static void CorpseAsk(uint8_t* slot0, int pick) {             // asks for the de
 static bool CorpseStart(uint8_t* e, float H, int type, int group) {          // worker thread, right after the player has stepped out
     if (!g_corpseOn || !e) return false;
     Corpse* f = nullptr; for (Corpse& k : g_corpse) if (!k.ch) { f = &k; break; }
-    if (!f) { f = &g_corpse[0]; for (Corpse& k : g_corpse) if (k.age > f->age) f = &k; RequestDespawn(f->ch); f->ch = nullptr; }
-    Corpse& k = *f; k.type = (uint16_t)type; k.group = group; k.nDead = k.nFx = 0; k.H = H; k.age = k.fx = 0.f; k.down = -1.f; k.al = 1.f; k.killed = k.told = false; k.seen = GetTickCount(); k.first = 0;
-    DeadStates(k); InterlockedExchangePointer((void* volatile*)&k.ch, e); Log("body: left behind (type %d, group %d, %d death states)", type, group, k.nDead); return true;
+    if (!f) return false; // retire this form instead of evicting an older, fading body
+    Corpse& k = *f; k.identity = g_ownedForm; k.type = (uint16_t)type; k.group = group; k.nDead = k.nFx = 0; k.H = H; k.age = k.fx = 0.f; k.down = -1.f; k.al = 1.f; k.killed = k.told = false; k.seen = GetTickCount(); k.first = 0;
+    DeadStates(k); InterlockedExchangePointer((void* volatile*)&k.ch, e); CombatLog("body: left behind (type %d, group %d, %d death states)", type, group, k.nDead); return true;
 }
-static void CorpseFadeAt(uint8_t* ctl, float al) {            // opacity of the body: the game's own fade factor (see HideVisual)
+static void CorpseFadeAt(uint8_t* ctl, float al) {            // opacity of the body: the game's own fade factor (see VisualVisibility)
     uint8_t* vis = *(uint8_t**)(ctl + 0x308); if (!vis || *(uintptr_t*)vis != g_base + kRvaVisualVt || *(uint8_t**)(vis + 8) != ctl) return;
     uint8_t* inst = *(uint8_t**)(vis + 0x40); uint8_t* rec = inst ? *(uint8_t**)(inst + 0x190) : nullptr; if ((uintptr_t)rec < 0x10000000000ull || (uintptr_t)rec > 0x7ff000000000ull) return;
     *(float*)(rec + 0x28) = al; *(float*)(rec + 0x2c) = 0.f; *(float*)(rec + 0x30) = 0.f;
@@ -42,16 +42,16 @@ static void CorpseTick(uint8_t* ch, bool late) {              // before and afte
     for (Corpse& k : g_corpse) {
         if (k.ch != ch) continue;
         __try {
-            if (*(uint16_t*)(ch + 0x44) != k.type) { k.ch = nullptr; return; }           // the place in memory belongs to somebody else by now
+            if (!k.identity.same(Identity(ch))) { k.ch = nullptr; return; }           // the place in memory belongs to somebody else by now
             uint8_t* ctl = *(uint8_t**)(ch + 0xb00); const bool ok = ctl && *(uintptr_t*)ctl == g_base + kRvaControllerVt;
             if (late) { if (ok && k.al < 1.f) CorpseFadeAt(ctl, k.al); return; }
             const DWORD now = GetTickCount(); const float dt = (std::min)((DWORD)100, now - k.seen) * 0.001f; k.seen = now; k.age += dt;
             if (ok) {
                 uint8_t* comp = *(uint8_t**)(ctl + 0x2d0); uint8_t* slot0 = comp ? comp + 0x20 : nullptr; uint8_t* nd = slot0 ? *(uint8_t**)slot0 : nullptr; const uint32_t id = nd ? *(uint32_t*)nd : 0; const bool dead = IsDeadState(k, id);
-                if (!k.killed) { k.killed = true; const bool s = Slay(ch); Log("body: the game's own death %s", s ? "asked for" : "is not allowed for him, only the fall"); }
+                if (!k.killed) { k.killed = true; const bool s = Slay(ch); CombatLog("body: the game's own death %s", s ? "asked for" : "is not allowed for him, only the fall"); }
                 if (!dead && slot0 && k.age < 25.f) CorpseAsk(slot0, (int)g_corpsePick);
-                if (dead && k.down < 0.f) { k.down = k.age; k.first = id; Log("body: goes down after %.2f s (state %u, clip %d)", k.age, id, *(int*)(nd + 4)); }
-                else if (k.down < 0.f && k.age > 5.f) { k.down = k.age; Log("body: no death state came within 5 s (state %u, clip %d), fading him where he stands", id, nd ? *(int*)(nd + 4) : 0); }
+                if (dead && k.down < 0.f) { k.down = k.age; k.first = id; CombatLog("body: goes down after %.2f s (state %u, clip %d)", k.age, id, *(int*)(nd + 4)); }
+                else if (k.down < 0.f && k.age > 5.f) { k.down = k.age; CombatLog("body: no death state came within 5 s (state %u, clip %d), fading him where he stands", id, nd ? *(int*)(nd + 4) : 0); }
                 const float lie = k.down < 0.f ? 0.f : (k.age - k.down) * 1000.f - g_corpseLie, s = lie / (float)(std::max)(500L, (LONG)g_corpseFade);
                 k.al = s <= 0.f ? 1.f : s >= 1.f ? 0.f : 1.f - s * s * (3.f - 2.f * s);
                 if (k.age >= k.fx && s < 0.75f && EffMgr()) {       // steam rises from his own limbs, wherever they lie
@@ -61,7 +61,7 @@ static void CorpseTick(uint8_t* ch, bool late) {              // before and afte
                     k.nFx++;
                 }
             }
-            if (k.al <= 0.f || k.age > 30.f) { RequestDespawn(ch); Log("body: gone after %.1f s", k.age); k.ch = nullptr; }
+            if (k.al <= 0.f || k.age > 30.f) { RemoveHere(k.identity); CombatLog("body: gone after %.1f s", k.age); k.ch = nullptr; }
         } __except (EXCEPTION_EXECUTE_HANDLER) { k.ch = nullptr; }
         return;
     }

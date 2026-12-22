@@ -10,7 +10,72 @@ static Contacts source(uintptr_t id, float power = 1.f) {
     result.add(id, power);
     return result;
 }
+static void pursuitTests() {
+    assert(OrdinaryTitan(400, 101, false, false));
+    assert(OrdinaryTitan(699, 101, false, false));
+    assert(!OrdinaryTitan(399, 101, false, false));
+    assert(!OrdinaryTitan(696, 101, false, false));
+    assert(!OrdinaryTitan(741, 101, false, false));
+    assert(!OrdinaryTitan(512, 24, false, false));
+    assert(!OrdinaryTitan(512, 101, true, false));
+    assert(!OrdinaryTitan(512, 101, false, true));
+
+    using Action = Pursuit::Action;
+    using Focus = Pursuit::Focus;
+    Pursuit p = {};
+    float enemy[3] = {1000, 0, -3000};
+    float form[3] = {7500, 0, -3000};
+    const float radius = 6500.f;
+    assert(p.update(0, Focus::Idle, 0, enemy, form) == Action::None);
+    assert(p.update(0, Focus::Other, radius, enemy, form) == Action::None);
+    assert(p.update(0, Focus::Form, radius, enemy, nullptr) == Action::None);
+    form[1] = 2500;
+    assert(p.update(0, Focus::Idle, radius, enemy, form) == Action::None);
+    form[1] = 0;
+    assert(p.update(0, Focus::Idle, radius, enemy, form) == Action::Request);
+    p.confirm(false, enemy);
+    assert(!p.anchored && !p.assigned);
+    assert(p.update(1499, Focus::Idle, radius, enemy, form) == Action::None);
+    assert(p.update(1500, Focus::Idle, radius, enemy, form) == Action::Request);
+    p.confirm(true, enemy);
+    assert(p.assigned && p.anchored);
+
+    // A chase stays lively at the edge of sight, then ends even if a moving
+    // player keeps just ahead. Repeated requests cannot relocate the origin.
+    enemy[0] = 7000;
+    form[0] = 10750;
+    assert(p.update(1600, Focus::Form, radius, enemy, form) == Action::None);
+    form[0] += 1;
+    assert(p.update(1700, Focus::Form, radius, enemy, form) == Action::Release);
+    assert(p.update(4000, Focus::Idle, radius, enemy, form) == Action::None);
+    form[0] = 7300;
+    assert(p.update(4100, Focus::Idle, radius, enemy, form) == Action::Request);
+    p.confirm(true, enemy);
+    enemy[0] = 7501;
+    assert(p.update(4200, Focus::Form, radius, enemy, form) == Action::Release);
+    assert(p.update(9000, Focus::Idle, radius, enemy, form) == Action::None);
+
+    // A changed game target disowns the assignment. An independently chosen
+    // shifter target stays with the game, even at the end of a shift.
+    enemy[0] = 5000;
+    assert(p.update(9100, Focus::Idle, radius, enemy, form) == Action::Request);
+    p.confirm(true, enemy);
+    assert(p.update(9200, Focus::Other, radius, enemy, nullptr) == Action::None);
+    assert(!p.assigned);
+    assert(p.update(9300, Focus::Form, radius, enemy, nullptr) == Action::None);
+    assert(p.update(11000, Focus::Idle, radius, enemy, form) == Action::Request);
+    p.confirm(true, enemy);
+    assert(p.update(11001, Focus::Form, radius, enemy, nullptr) == Action::Release);
+    assert(p.update(11002, Focus::Form, radius, enemy, nullptr) == Action::None);
+
+    Pursuit wrap = {};
+    assert(wrap.update(UINT32_MAX - 1000, Focus::Idle, radius, enemy, form) == Action::Request);
+    wrap.confirm(false, enemy);
+    assert(wrap.update(498, Focus::Idle, radius, enemy, form) == Action::None);
+    assert(wrap.update(499, Focus::Idle, radius, enemy, form) == Action::Request);
+}
 int main() {
+    pursuitTests();
     const Rules cfg = {};
     State normal = {};
     assert(normal.hit(cfg, 0, 741, 150, 1000, source(1)).stagger);

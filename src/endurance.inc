@@ -5,7 +5,18 @@ static void ShiftLoad(const char* ini) {
         return ModSetting("Shifting", key, def, low, high, ini);
     };
     const int old = (std::min)(120, (std::max)(0, (int)GetPrivateProfileIntA("TitanShift", "Cooldown", 8, ini)));
-    g_shift.duration = setting("DurationSeconds", 30, 1, 3600);
+    // v1 wrote the 30 s default into every player's INI. Migrate it once.
+    // Afterwards even an explicitly restored 30 s is a custom choice.
+    const int version = GetPrivateProfileIntA("Shifting", "DurationVersion", 1, ini);
+    const int saved = setting("DurationSeconds", g_shift.duration, 1, 3600);
+    g_shift.duration = ShiftBudget::durationSetting(saved, version);
+    if (version < 2) {
+        if (saved != g_shift.duration
+            && !WritePrivateProfileStringA("Shifting", "DurationSeconds", "90", ini))
+            Log("shifting: using 90 seconds but could not save the duration");
+        else if (!WritePrivateProfileStringA("Shifting", "DurationVersion", "2", ini))
+            Log("shifting: could not save the duration version");
+    }
     g_shift.capacity = setting("MaxCharges", 2, 1, 20);
     g_shift.recharge = setting("RechargeSeconds", 60, 1, 3600);
     g_shift.normal = setting("CooldownSeconds", old == 8 ? 30 : old, 0, 3600);

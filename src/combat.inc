@@ -40,22 +40,30 @@ static bool CombatListed(uint16_t type, const uint16_t (&types)[64]) {
 static const char* const kCombatText[] = {
     "", "Left arm", "Right arm", "Left leg", "Right leg", "Head", "Body", "Nape",
     "Left arm weakened", "Right arm weakened", "Left leg slowed", "Right leg slowed", "Dazed",
-    "Nape open - get behind", "Defense broken", "Nape finish", "Guarded - stagger first",
+    "Nape open", "Defense broken", "Nape finish", "Guarded - stagger first",
     "L arm weak / Nape open", "R arm weak / Nape open", "L leg hit / Nape open",
-    "R leg hit / Nape open", "Dazed / Nape open"
+    "R leg hit / Nape open", "Dazed / Nape open",
+    "L arm / Nape open", "R arm / Nape open", "L leg / Nape open",
+    "R leg / Nape open", "Head / Nape open", "Body / Nape open"
 };
-static volatile LONG g_combatNotice = 0;
+static volatile LONG g_combatNotice = 0, g_staggerPercent = -1;
 static volatile DWORD g_noticeUntil = 0;
-static void CombatNotice(const Combat::Result& result, DWORD now, unsigned left, bool guarded) {
+static void CombatNotice(const Combat::Result& result, DWORD now, unsigned left, bool guarded, int pressure) {
     LONG id = 1 + (int)result.zone;
     if (result.finish) id = 15;
     else if (result.phase) id = 14;
-    else if (left) id = result.broken ? 17 + (int)result.zone : 13;
+    else if (left) {
+        if (result.broken) id = 17 + (int)result.zone;
+        else if (result.opened) id = 13;
+        else id = 22 + (int)result.zone;
+    }
     else if (result.broken) id = 8 + (int)result.zone;
     else if (guarded) id = 16;
     // A crowd around the player should not drown out a finish opportunity.
     if (!left && !result.finish && !result.phase && (g_combatNotice == 13 || g_combatNotice >= 17)
         && (LONG)(g_noticeUntil - now) > 0) return;
+    if (g_combatNotice == 15 && !result.finish && (LONG)(g_noticeUntil-now) > 800) return;
+    g_staggerPercent = (left || result.phase || result.finish) ? -1 : 100*pressure/g_combat.stagger;
     g_noticeUntil = now + (left && !result.finish ? left : 1400u);
     InterlockedExchange(&g_combatNotice, id);
 }
@@ -78,7 +86,7 @@ static bool EnemyTarget(uint8_t* ch, CombatTarget& t) {
     if (!ctl || *(uintptr_t*)ctl != g_base + kRvaControllerVt || Dying(ctl)) return false;
     uint8_t* rec = *(uint8_t**)(ctl+0x2f0);
     if (!rec || (*(uint32_t*)(rec+0xb8) & 0x100)) return false; // game-protected objective
-    t = {ch, ctl, rec, type, *(uint16_t*)(ch+0xb48), CombatMission()};
+    t = {ch, ctl, rec, type, *(uint16_t*)(ch+0xb48), (LONG)WorldId()};
     return true;
 }
 
@@ -127,7 +135,7 @@ static float EnemyPower(uint8_t* attackerCtl) {
     for (unsigned i = EnemyIndex(attackerCtl), n = 0; n < 768; ++n, i = (i+1)%768) {
         const CombatEnemy& e = g_enemies[i];
         if (!e.identity.ctl) break;
-        if (e.identity.ctl == attackerCtl && e.identity.mission == CombatMission() &&
+        if (e.identity.ctl == attackerCtl && e.identity.mission == (LONG)WorldId() &&
             now-e.state.last < 30000u) return e.state.power(g_combat);
     }
     return 1.f;
@@ -145,20 +153,72 @@ static bool CombatBone(uint8_t* ctl, int slot, Combat::Point root, Combat::Point
     out = q;
     return true;
 }
-static Combat::Sweep SwingPath(uint8_t* me, uint32_t move) {
-    static Combat::Sweep last = {};
+static Combat::Sweep SwingPath(uint8_t* me, uint32_t move, float t) {
+    static Combat::LimbFrame last = {};
     static LONG id = 0;
-    Combat::Sweep path = {};
-    const int slot = Combat::FootMove(move) ? 16 : 26;
-    for (int i=0; i<2; ++i) {
-        path.valid[i] = CombatBone(*(uint8_t**)(me+0xb00), slot+i, CombatPosition(me), path.to[i]);
-        path.from[i] = id == g_blowId && last.valid[i] ? last.to[i] : path.to[i];
-    }
+    static uint32_t state = 0;
+    Combat::LimbFrame frame = {};
+    frame.root = CombatPosition(me);
+    frame.time = t;
+    const bool bite = Combat::BiteMove(move);
+    const int slot = bite ? 8 : Combat::FootMove(move) ? 16 : 26;
+    uint8_t* ctl = *(uint8_t**)(me+0xb00);
+    for (int i=0; i<(bite ? 1 : 2); ++i)
+        frame.valid[i] = CombatBone(ctl, slot+i, frame.root, frame.tip[i]);
+    const bool same = id == g_blowId && state == g_run.seen;
+    const float end = g_run.open && t > g_run.w1 ? t : g_run.w1;
+    const Combat::Sweep path = Combat::ClipSwing(same ? last : frame, frame, g_run.w0, end);
     id = g_blowId;
-    last = path;
+    state = g_run.seen;
+    last = frame;
     return path;
 }
 static bool Facing(uint8_t* me, float* f);
+// The controls panel reads a short text cue, never a character pointer.
+// Refresh the angle on the chosen enemy's own update. No aim or AI changes.
+static SRWLOCK g_guideLock = SRWLOCK_INIT;
+static CombatTarget g_guideTarget = {};
+static DWORD g_guideEnd = 0;
+static volatile DWORD g_guideAt = 0;
+static volatile LONG g_guideHint = 0;
+static uint8_t* volatile g_guideActor = nullptr;
+static void GuideStart(const CombatTarget& t, DWORD end) {
+    if (!TryAcquireSRWLockExclusive(&g_guideLock)) return;
+    g_guideTarget = t;
+    g_guideEnd = end;
+    g_guideActor = t.ch;
+    InterlockedExchange(&g_guideHint,0);
+    ReleaseSRWLockExclusive(&g_guideLock);
+}
+static int GuideAngle(uint8_t* ch, uint8_t* me) {
+    CombatTarget t;
+    if (!EnemyTarget(ch,t) || !SameTarget(t,g_guideTarget)) return 0;
+    float target[2], player[2];
+    if (!Facing(ch,target) || !Facing(me,player)) return 0;
+    const auto d = CombatPosition(ch)-CombatPosition(me);
+    if (Combat::Rear(target[0],target[1],d.x,d.z) < g_combat.rearCos) return 1;
+    if (Combat::Rear(player[0],player[1],d.x,d.z) < 0.85f) return 2;
+    return 3;
+}
+static void GuideTick(uint8_t* ch, uint8_t* me) {
+    if (ch != g_guideActor || !TryAcquireSRWLockExclusive(&g_guideLock)) return;
+    const DWORD now = CombatNow();
+    int hint = 0;
+    if (ch == g_guideActor && me && (LONG)(g_guideEnd-now) > 0) {
+        __try { hint = GuideAngle(ch,me); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    } else if (ch == g_guideActor) g_guideActor = nullptr;
+    if (ch == g_guideActor || !g_guideActor) {
+        g_guideAt = now;
+        InterlockedExchange(&g_guideHint,hint);
+    }
+    ReleaseSRWLockExclusive(&g_guideLock);
+}
+static const char* GuideText() {
+    static const char* const hints[] = {nullptr,"Circle behind","Face its back","Rear lined up"};
+    const LONG hint = g_guideHint;
+    return hint > 0 && hint <= 3 && CombatNow()-g_guideAt < 300u ? hints[hint] : nullptr;
+}
 static Combat::BodyPoints EnemyBody(CombatEnemy& enemy) {
     using namespace Combat;
     const CombatTarget& t = enemy.identity;
@@ -166,9 +226,11 @@ static Combat::BodyPoints EnemyBody(CombatEnemy& enemy) {
     b.root = CombatPosition(t.ch);
     float f[2] = {};
     if (!Facing(t.ch, f)) { f[0] = *(float*)(t.ch+0x70); f[1] = *(float*)(t.ch+0x78); }
-    b.forward = {f[0],0.f,f[1]};
+    const float len = sqrtf(f[0]*f[0] + f[1]*f[1]);
+    if (len > 0.3f && len < 2.f) b.forward = {f[0]/len,0.f,f[1]/len};
     const float reported = *(float*)(t.ch+0x30);
     const bool head = CombatBone(t.ctl, 8, b.root, b.crown) && b.crown.y > b.root.y + 150.f;
+    b.headValid = head;
     const float above = head ? b.crown.y-b.root.y : 0.f;
     const float estimate = Height(reported, above);
     if (head || (reported >= 200.f && reported != 2200.f))
@@ -209,42 +271,58 @@ struct CombatBlow {
     Combat::Source source;
     Combat::Move move;
     int kind;
-    bool colossal;
+    int form;
     Combat::Point origin, heading;
     float reach;
     Combat::Sweep path;
+    uint32_t action = 0, moveId = 0;
+    bool berserk = false;
 };
 static bool CombatHit(const CombatTarget& t, const CombatBlow& attack, bool land = true) {
     using namespace Combat;
     const DWORD now = CombatNow();
     CombatEnemy* e = EnemyState(t, now);
-    if (!e || e->state.seen(attack.source, attack.id)) return false;
+    if (!e) return false;
+    const bool repeat = e->state.seen(attack.source, attack.id);
+    if (repeat && (attack.source != Melee || e->state.followThrough != attack.id)) return false;
     const BodyPoints body = EnemyBody(*e);
     const Contact hit = Locate(body, attack.path, attack.origin, attack.heading,
-                               attack.reach, attack.source, attack.move, attack.kind, attack.colossal);
+                               attack.reach, attack.source, attack.move, attack.kind, attack.form == 700);
     // Reserve range-only assistance for the actual impact frame. Otherwise
     // the first frame of the windup consumes a hit before the hand arrives.
-    if (!land && !hit.measured) return false;
+    if (!land && (!hit.measured || !attack.path.inWindow)) return false;
+    const bool neck = hit.nape && hit.measured && attack.path.inWindow;
+    if (repeat && !neck) return false;
     const Point dir = body.root-attack.origin;
     const float rear = Rear(body.forward.x, body.forward.z, dir.x, dir.z);
     const bool tough = NeedsOpening(body.height, e->boss, e->special, g_combat);
     const Impact input = {attack.id, now, attack.source, attack.move, hit.zone, attack.kind,
-                          tough, e->boss, attack.colossal, rear, hit.aimed};
+                          tough, e->boss, rear, neck, attack.form, attack.action, attack.moveId, attack.berserk};
+    const State before = e->state;
     const Result result = Resolve(e->state, input, g_combat);
-    if (!result.accepted || (result.finish && !SlayByForm(t.ch))) return false;
+    if (!result.accepted) return false;
+    if (result.finish && !SlayByForm(t.ch)) {
+        e->state = before; // a rejected request cannot spend the opening
+        if (g_traceCombat) CombatLog("combat: no nape finish accepted for type %u",(unsigned)t.type);
+        return false;
+    }
     const unsigned left = e->state.remaining(now, g_combat);
     const float loss = result.finish ? 0.f : BodyDamage(*e, result.points);
     if (!result.finish && e->ordinary) ReactionMark(t.ch, e->state.legs(g_combat), left);
-    const bool guarded = tough && rear >= g_combat.rearCos && (hit.aimed || hit.zone == Nape);
-    CombatNotice(result, now, left, guarded);
+    const bool guarded = tough && rear >= g_combat.rearCos && neck;
+    CombatNotice(result, now, left, guarded, e->state.pressure);
+    if (left) GuideStart(t,now+left);
     const float p[] = {hit.at.x,hit.at.y,hit.at.z};
-    // Normal numbers show combat points. Only a confirmed nape finish gets a burst.
-    DmgShow(p, result.finish ? *(uint32_t*)(t.ch+0xc8) : (uint32_t)result.points, result.finish);
+    // A burst denotes a neck finish. Never present the enemy's remaining
+    // health as the strength of a blow.
+    DmgShow(p, (uint32_t)result.points, result.finish);
     if (result.broken || result.phase)
         EffAsk(1031,p[0],p[1],p[2],0.f,(std::min)(0.85f,body.height/3000.f),0,1400);
     if (g_traceCombat)
-        CombatLog("combat: type=%u cm=%.0f tough=%d boss=%d blow=%u mode=%d part=%s rear=%.2f power=%d lostHP=%.1f break=%d open=%u phase=%d finish=%d",
-            (unsigned)t.type, body.height, (int)tough, (int)e->boss, attack.id, (int)attack.source,
-            kCombatText[1+result.zone], rear, result.points, loss, (int)result.broken, left, e->state.phases, (int)result.finish);
+        CombatLog("combat: type=%u cm=%.0f tough=%d boss=%d form=%d move=%u action=%u blow=%u mode=%d contact=%s measured=%d neckCm=%.0f rear=%.2f part=%s power=%d lostHP=%.1f break=%d open=%u phase=%d finish=%d",
+            (unsigned)t.type, body.height, (int)tough, (int)e->boss, attack.form, attack.moveId,
+            attack.action, attack.id, (int)attack.source, kCombatText[1+hit.zone],
+            (int)hit.measured, hit.neckMiss, rear, kCombatText[1+result.zone], result.points,
+            loss, (int)result.broken, left, e->state.phases, (int)result.finish);
     return true;
 }
