@@ -18,7 +18,7 @@ Version 1.1.4. Pick one and send a fix.
   progressing. Not looked into.
 - **Chapter 7, the fight with Reiner**: the Attack Titan's AI breaks with the mod loaded.
 - **A story mission with a wall breach** says the Titan cannot be loaded there (reported on an older version).
-- **Colossal Titan**: one report of dying when changing back. Not looked into.
+- **Colossal Titan** — Players have reported dying when changing back. Combat v2.1 adds an [exit shield and steam dispersal](COMBAT.md#returning-to-your-scout). The cause and in-game result remain unconfirmed.
 - Not every move of every Titan has been checked one by one.
 
 ## Wishes from players

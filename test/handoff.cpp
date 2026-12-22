@@ -2,6 +2,7 @@
 // synthetic actors. Sleep advances mock game frames, with no Windows calls.
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include "mockwin.h"
 #include "../src/endurance.h"
 #include "../src/padinput.h"
@@ -29,10 +30,11 @@ static bool ApplyMove(uint8_t* ch,const float* target) {
 }
 static int NativeGroup(int) { return 24; }
 static uint16_t TypeGroup(uint16_t type) { return type == 818 ? 31 : 24; }
-static int BaseOf(int type) { return type; }
+static int BaseOf(int type) { return type == 770 || type == 775 ? 700 : type; }
 static bool IsCorpse(const uint8_t*) { return false; }
 #include "../src/actors.inc"
 static LONG g_protect = 1, g_refills;
+static bool Dying(uint8_t* ctl) { return (*(uint64_t*)(ctl+0xb8) & (1ull << 50)) != 0; }
 #include "../src/scout.inc"
 #include "../src/entry.inc"
 #include "../src/visibility.inc"
@@ -57,6 +59,17 @@ static void DriveOn() {
     g_scoutTeamSaved = g_savedTeam = -1;
 }
 #include "../src/handoff.inc"
+static bool busy, g_hitHooked = true, g_hpOn = true;
+static int drained;
+static bool FeelNothing(uint8_t*) { if (busy) return false; ++drained; return true; }
+static int SetTeam(uint8_t* ch,int team) {
+    const int old = ch[0x20b];
+    ch[0x20b] = (uint8_t)team;
+    return old;
+}
+static struct { uint8_t *form, *scout; LONG n, poise; } hits;
+static auto* g_hit = &hits;
+#include "../src/recovery.inc"
 
 static uint8_t pool;
 template<class T> static T& at(uint8_t* p,int off) { return *reinterpret_cast<T*>(p+off); }
@@ -245,6 +258,213 @@ static void protection() {
     g_parkedHealth.restore();
     assert(current == 8.f);
 }
+// The real worker and update paths share these slots with the incoming-hit
+// filter. Model a normal contact and a direct HP change separately.
+static bool blocks(uint8_t* victim) {
+    return g_hitHooked && g_hit && g_hit->poise && g_hit->form == victim;
+}
+static void exitFrom(uint16_t type, bool guard = true, bool transformed = true) {
+    setup(Mode::Normal);
+    g_ownedForm = Identity(titan.ch);
+    g_ownedForm.type = type;
+    g_transformed = transformed;
+    g_drive = 1;
+    ParkScoutTeam(scout.ch);
+    assert(scout.ch[0x20b] == 1 && g_scoutTeamSaved == 0);
+    g_recovery.drivingHit(titan.ctl,nullptr);
+    g_recovery.drivingHit(nullptr,scout.ctl);
+    assert(!blocks(titan.ctl)); // Titan still takes enemy damage
+    BeginScoutReturn(guard,scout.ctl);
+    assert(!g_drive);
+    g_recovery.drivingHit(titan.ctl,nullptr); // late Titan update
+    g_recovery.clearDrivingHit(); // WakeScout
+    g_transformed = 0;
+    g_ownedScout = {}; // retirement can precede the first Scout update
+    ScoutReturnTick(nullptr,false);
+    assert(!scout.ch[0x20b] && g_scoutTeamSaved == -1);
+}
+static void recovery() {
+    auto& visible = at<uint32_t>(scout.ch,0xc8);
+    auto& current = at<float>(scout.rec,0x3c);
+    visible = 44;
+    current = 44.5f;
+    assert(LeaveBody(741) && LeaveBody(710));
+    for (auto type : {700,770,775}) {
+        assert(!LeaveBody(type));
+        exitFrom((uint16_t)type);
+        assert(g_recovery.left == 6000 && blocks(scout.ctl) && !blocks(titan.ctl));
+        now += 40000; // paused
+        ScoutReturnTick(nullptr,false);
+        assert(g_recovery.left == 6000);
+        busy = true;
+        ScoutReturnTick(scout.ch,false);
+        assert(g_recovery.drain);
+        busy = false;
+        const int previously = drained;
+        ScoutReturnTick(scout.ch,false);
+        ScoutReturnTick(scout.ch,false);
+        assert(!g_recovery.drain && drained == previously + 1);
+        ++g_hit->n;
+        visible = 4; current = 4.5f;
+        ScoutReturnTick(scout.ch,true);
+        assert(current == 44.5f && visible == 44);
+        combatTime += 5999;
+        ScoutReturnTick(nullptr,false);
+        assert(g_recovery.left == 1 && blocks(scout.ctl));
+        ++combatTime;
+        ScoutReturnTick(nullptr,false); // expire even without a character update
+        assert(!g_recovery.left && !g_hit->poise && !g_hit->form && !g_hit->scout);
+    }
+    g_colossalCollapse = 1;
+    assert(LeaveBody(770));
+    g_colossalCollapse = 0;
+    combatTime = UINT32_MAX - 67;
+    exitFrom(710);
+    assert(g_recovery.left == 4000 && blocks(scout.ctl));
+    combatTime += 1000;
+    ScoutReturnTick(scout.ch,false);
+    assert(g_recovery.left == 3000);
+    visible = 80; current = 80;
+    ScoutReturnTick(scout.ch,true);
+    visible = 20; current = 20;
+    ScoutReturnTick(scout.ch,false);
+    assert(current == 80 && visible == 80); // preserve healing
+    auto& ctl = at<uint8_t*>(scout.ch,0xb00);
+    ctl = nullptr;
+    ScoutReturnTick(nullptr,false);
+    assert(g_recovery.left && !blocks(scout.ctl));
+    Synthetic rebuilt(2,true);
+    ctl = rebuilt.ctl;
+    at<float>(rebuilt.rec,0x38) = 100;
+    at<float>(rebuilt.rec,0x3c) = 40;
+    ScoutReturnTick(scout.ch,false);
+    assert(blocks(rebuilt.ctl) && !blocks(scout.ctl));
+    assert(at<float>(rebuilt.rec,0x3c) == 40); // never copy across records
+    ctl = scout.ctl;
+    g_recovery.cancel(true); // unhook/next shift
+    assert(!g_recovery.left && !blocks(rebuilt.ctl));
+    exitFrom(741);
+    ++at<uint16_t>(scout.ch,0xb48);
+    ScoutReturnTick(nullptr,false);
+    assert(!g_recovery.left && !blocks(scout.ctl));
+    --at<uint16_t>(scout.ch,0xb48);
+    exitFrom(741);
+    ++g_worldId;
+    ScoutReturnTick(nullptr,false);
+    assert(!g_recovery.left && !blocks(scout.ctl));
+    exitFrom(741);
+    g_recovery.cancel(false); // area exit
+    assert(!g_recovery.left);
+    exitFrom(741,false);
+    assert(!g_recovery.left && !blocks(scout.ctl));
+    exitFrom(741,true,false); // failed entry
+    assert(!g_recovery.left);
+    g_sceneCut = 2;
+    exitFrom(741);
+    assert(!g_recovery.left);
+    g_sceneCut = 0;
+    g_exitSeconds = 0;
+    exitFrom(741);
+    assert(!g_recovery.left);
+    g_exitSeconds = 4;
+    g_hitHooked = false;
+    exitFrom(741);
+    assert(g_recovery.left && !blocks(scout.ctl));
+    ScoutReturnTick(scout.ch,false);
+    visible = 13; current = 13;
+    ScoutReturnTick(scout.ch,true);
+    assert(visible == 80 && current == 80);
+    current = 0;
+    visible = 0;
+    ScoutReturnTick(scout.ch,true);
+    assert(!g_recovery.left && !visible && !current); // no resurrection
+    g_hitHooked = true;
+    current = 50; visible = 50;
+    exitFrom(741);
+    ScoutReturnTick(scout.ch,false);
+    current = 0; // HP record can be depleted before the displayed value
+    ScoutReturnTick(scout.ch,true);
+    assert(!g_recovery.left && !blocks(scout.ctl) && !current);
+    current = 50; visible = 50;
+    exitFrom(741);
+    at<uint64_t>(scout.ctl,0xb8) = 1ull << 50;
+    ScoutReturnTick(scout.ch,false);
+    assert(!g_recovery.left && !blocks(scout.ctl));
+    at<uint64_t>(scout.ctl,0xb8) = 0;
+}
+static void healing() {
+    setup(Mode::Normal);
+    auto& visible = at<uint32_t>(scout.ch,0xc8);
+    auto& current = at<float>(scout.rec,0x3c);
+    at<float>(scout.rec,0x38) = 200.f;
+    current = 50; visible = 25;
+    g_drive = 1;
+    g_parkedHealth.tick(scout.ch);
+    assert(current == 1000000.f && visible == 100);
+    combatTime += 15000;
+    now += 80000; // most wall time was spent paused
+    g_drive = 0;
+    at<uint8_t*>(scout.ch,0xb00) = nullptr;
+    g_parkedHealth.tick(scout.ch);
+    combatTime += 1700;
+    at<uint8_t*>(scout.ch,0xb00) = scout.ctl;
+    g_parkedHealth.tick(scout.ch);
+    assert(current == 80 && visible == 40); // 15%, using each max independently
+    current = 30; visible = 15;
+    combatTime += 5000;
+    g_parkedHealth.tick(scout.ch);
+    assert(current == 30 && visible == 15); // ordinary human play
+    g_drive = 1;
+    g_parkedHealth.tick(scout.ch);
+    combatTime += 90000;
+    g_drive = 0;
+    g_parkedHealth.tick(scout.ch);
+    assert(current == 200 && visible == 100);
+    g_scoutRegenPercent = 0;
+    current = 60; visible = 30;
+    g_drive = 1;
+    g_parkedHealth.tick(scout.ch);
+    combatTime += 40000;
+    g_drive = 0;
+    g_parkedHealth.tick(scout.ch);
+    assert(current == 60 && visible == 30);
+    g_scoutRegenPercent = 1;
+    g_drive = 1;
+    g_parkedHealth.tick(scout.ch);
+    combatTime += 10000;
+    current = 0; visible = 0;
+    g_drive = 0;
+    g_parkedHealth.tick(scout.ch);
+    assert(current == 0 && !visible);
+    current = 60; visible = 30;
+    g_drive = 1;
+    g_parkedHealth.tick(scout.ch);
+    combatTime += 35000;
+    g_parkedHealth.restore(); // leaving the area restores without bonus
+    assert(current == 60 && visible == 30);
+    g_drive = 0;
+}
+static void releaseDuringUpdate() {
+    setup(Mode::Normal);
+    auto& visible = at<uint32_t>(scout.ch,0xc8);
+    auto& current = at<float>(scout.rec,0x3c);
+    current = 60; visible = 30;
+    g_drive = 1;
+    g_transformed = 1;
+    g_ownedForm = Identity(titan.ch);
+    g_parkedHealth.tick(scout.ch);
+    g_recovery.drivingHit(titan.ctl,scout.ctl);
+    combatTime += 20000;
+    BeginScoutReturn(true,scout.ctl);
+    assert(blocks(scout.ctl));
+    current = 200; // the game clamped parked HP in the last update
+    ScoutReturnTick(scout.ch,true);
+    assert(!g_recovery.record);
+    g_parkedHealth.tick(scout.ch);
+    ScoutReturnTick(scout.ch,false);
+    assert(current == 100 && visible == 50);
+    g_recovery.cancel(true);
+}
 static void visuals() {
     setup(Mode::Normal);
     g_drive = 1;
@@ -289,7 +509,10 @@ int main() {
     transfer();
     lifetime();
     protection();
+    recovery();
+    healing();
+    releaseDuringUpdate();
     visuals();
     campaign();
-    std::puts("PASS: moving handoff, failed shifts and refunds, controller changes, cleanup, visuals and shared banks");
+    std::puts("PASS: moving handoff, refunds, cleanup, Scout healing, exit shields, visuals and shared banks");
 }

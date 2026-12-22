@@ -1,6 +1,8 @@
-# Titan Shift Combat v2 for Windows PC
+# Titan Shift Combat v2.1 for Windows PC
 
-This branch is for single-player A.O.T. 3 on Windows. An Xbox controller is optional. The mod has passed standalone tests and Windows x64 cross-compilation. **The changes still need a playtest in A.O.T. 3.**
+This branch is for single-player A.O.T. 3 on Windows. An Xbox controller is optional. The mod has passed standalone tests and Windows x64 cross-compilation. **The v2.1 exit changes still need a playtest in A.O.T. 3.**
+
+Already playing v2? You can [turn on the loading-screen experiment](#test-mission-and-fast-travel-loading) in your current installation. The new [Scout healing and exit shield](#returning-to-your-scout) need the v2.1 DLL.
 
 ## Update your working copy
 
@@ -13,9 +15,9 @@ powershell -ExecutionPolicy Bypass -File release.ps1
 ```
 
 4. Wait for `built release\dinput8.dll`. Copy that file beside `AOT3.exe`, replacing only your previous Titan Shift DLL. Keep your existing `TitanShift\pace.bin` and settings. For a first install, create `TitanShift` there and copy the included `pace.bin` into it. If you use a mod loader with `TitanShift.asi`, keep your loader and replace only that plugin. Use one copy of Titan Shift.
-5. Check the DLL's **Properties → Details** for `Combat v2` or file version `1.1.4.2`. The first launch adds new settings to `TitanShift\TitanShift.ini`. If the game directory is read-only, check `%LOCALAPPDATA%\TitanShift`.
+5. Check the DLL's **Properties → Details** for `Combat v2.1` or file version `1.1.4.3`. The first launch adds new settings to `TitanShift\TitanShift.ini`. If the game directory is read-only, check `%LOCALAPPDATA%\TitanShift`.
 
-To roll back, close the game and restore the previous DLL and settings together. The [first combat source](https://github.com/crinsomkilla/titan-shift/archive/c6642a423f5213e9c9d3ccafd782787b891cc30b.zip) is available separately.
+To roll back, close the game and restore the previous DLL and settings together. The [previous v2 source](https://github.com/crinsomkilla/titan-shift/archive/ca1a9546c43f5441636eb086ba17eb0ec2653100.zip) is available separately.
 
 ## Try a moving shift
 
@@ -75,7 +77,26 @@ The first launch changes the old unversioned 30-second default to 90. Other dura
 
 - **Armored** takes half the normal damage. It takes three times as much pressure to stagger it. Closely spaced attacks can still overwhelm it.
 - **Colossal** takes just 5% of normal damage until overwhelmed. One hit worth 35% of full HP before toughness, or three different attackers each contributing at least 3% within four seconds, breaks its resistance. It briefly staggers and takes normal damage for three seconds.
-- At 3% form HP the mod requests a return to Scout. The game must expose a usable form health gauge for damage and knockouts. Only the parked Scout receives the mod's health protection. Changing back should restore the health you started with.
+- At 3% form HP the mod requests a return to Scout. The game must expose a usable form health gauge for damage and knockouts.
+
+## Returning to your Scout
+
+While you are shifted, your Scout recovers **1% of maximum HP per second of active play**. You receive that health on return, up to full HP. For example, a Scout who shifts at 40% HP and returns after 20 seconds should have 60%. The Titan still has its own health and regeneration.
+
+**SHIELD** counts down after a manual return, timeout or knockout. You can move and attack immediately. Normal incoming hits are filtered for **4 seconds**, or **6 seconds** after any playable Colossal. The Scout rejoins the original team on the first game update. A new shift or an area change cancels the shield. A failed shift grants no shield. The mod does not undo death flags, mission failures or scripted kills.
+
+Bertholdt, Armin and Eren's Colossal forms now disperse in steam by default. This avoids running the abandoned body's death sequence beside the Scout. The exact cause of the reported instant death is still unknown.
+
+| Setting in `[Shifting]` | Default | Effect |
+| --- | ---: | --- |
+| `ExitProtectionSeconds` | 4 | Normal exit shield, 0–15 seconds |
+| `ColossalExitProtectionSeconds` | 6 | Colossal exit shield, 0–15 seconds |
+| `ScoutRegenPercent` | 1 | Percent of maximum Scout HP earned per active second, 0–10 |
+| `ColossalCollapse` | 0 | Set to 1 to allow the old falling body when `BodyStays=1` |
+
+**First check** — Try manually leaving a Colossal in open space. Look for steam and the six-second countdown. Repeat near an ordinary Titan and check that normal damage returns when the countdown ends. Also try letting the timer expire.
+
+If you die on exit, look for `recovery:` in `TitanShift\TitanShift.log`. The lines show the form, health before and after, contacts during the shield, and why protection ended. If the panel shows **HP GUARD** and the log says `hit filter=0`, the normal hit filter was unavailable. In that case the mod can correct some nonlethal HP losses on update, but a lethal hit may get through. Share just the relevant lines with personal paths removed, plus the form and how the shift ended.
 
 ## Check unusual enemies or missing danger zones
 
@@ -91,7 +112,19 @@ With `TraceWorld=1`, the log samples the number of active enemy updates, the num
 
 ## Test mission and fast-travel loading
 
-**Off by default.** The mod waits for four seconds of continuous play before preparing a selected form. It skips already loaded resources and uses short checks instead of making the controls wait for the loader. The separate PC experiment below targets game-wide transitions. No speedup has been measured in the game here.
+This optional setting targets **loading screens when entering a mission, fast travelling or changing areas**. It is included in Combat v2 and v2.1 and starts off. There is no measured speedup in A.O.T. 3 yet. The separate `AutoPreload` setting prepares the selected Titan form.
+
+1. With the game closed, open the folder containing `AOT3.exe`. Open `TitanShift` and edit `TitanShift.ini` in Notepad. If it is missing, start the mod once, close the game and check again. The fallback location is `%LOCALAPPDATA%\TitanShift\TitanShift.ini`.
+2. Find the existing `[Loading]` section and change its `Mode` line. For automatic use, save it like this and restart the game.
+
+```ini
+[Loading]
+Mode=2
+```
+
+Keep the game focused and travel as a Scout. No button press is needed in this mode. The mod temporarily raises eligible low-priority A.O.T. 3 resource loaders to normal priority. In `TitanShift.log`, look for `travel: interval` after travelling. A positive `eligible loaders raised to normal` count means the mod changed at least one loader. The interval measures how long the change was attempted, not the full loading screen. A zero count means no eligible thread was changed. Set `Mode=0` and restart to switch it off.
+
+### Compare actual screen times with F5
 
 1. After the first run, close the game and edit `Mode=1` under `[Loading]` in `TitanShift\TitanShift.ini`. Restart. F5 must be free. If you assigned it to shifting or form selection, the trial disables itself.
 2. Pick one repeatable fast-travel route. Warm it up once. As a Scout, press **F5 immediately before confirming** travel and **F5 again when you regain control**. Return to your starting point without timing that leg.
@@ -108,7 +141,7 @@ Close the game before editing the existing keys in `TitanShift\TitanShift.ini`. 
 
 | Section | Settings |
 | --- | --- |
-| Shifting | DurationSeconds, MaxCharges, RechargeSeconds, CooldownSeconds, KnockoutSeconds, ColossalCooldownSeconds, ColossalKnockoutSeconds, AutoPreload |
+| Shifting | DurationSeconds, MaxCharges, RechargeSeconds, CooldownSeconds, KnockoutSeconds, ColossalCooldownSeconds, ColossalKnockoutSeconds, AutoPreload, ExitProtectionSeconds, ColossalExitProtectionSeconds, ScoutRegenPercent, ColossalCollapse |
 | Combat | LimbDurability, StaggerThreshold, NapeSeconds, RearArcDegrees, StunHeightCm, BodyDamagePercent, BossNapeHits, AggroMeters, TraceHits, TraceWorld |
 | Resilience | StaggerPercent, ArmoredStaggerMultiplier, ArmoredDamagePercent, ColossalDamagePercent, ColossalHeavyPercent, ColossalAttackers, ColossalGroupSeconds, ColossalHitPercent |
 | Loading | Mode |

@@ -23,7 +23,13 @@ static void ShiftLoad(const char* ini) {
     g_shift.knockout = setting("KnockoutSeconds", 60, 0, 3600);
     g_shift.colossal = setting("ColossalCooldownSeconds", 90, 0, 3600);
     g_shift.colossalKnockout = setting("ColossalKnockoutSeconds", 120, 0, 3600);
+    g_exitSeconds = setting("ExitProtectionSeconds", 4, 0, 15);
+    g_colossalExitSeconds = setting("ColossalExitProtectionSeconds", 6, 0, 15);
+    g_scoutRegenPercent = setting("ScoutRegenPercent", 1, 0, 10);
+    g_colossalCollapse = setting("ColossalCollapse", 0, 0, 1);
     g_shift.reset();
+    Log("recovery: shield normal/Colossal %d/%d s, Scout regen %d%%/s, Colossal collapse %d",
+        g_exitSeconds,g_colossalExitSeconds,g_scoutRegenPercent,g_colossalCollapse);
     Log("shifting: %d s, %d charges, recharge %d s, recovery normal/KO %d/%d s, Colossal %d/%d s",
         g_shift.duration, g_shift.capacity, g_shift.recharge, g_shift.normal, g_shift.knockout,
         g_shift.colossal, g_shift.colossalKnockout);
@@ -32,7 +38,7 @@ static void ShiftLoad(const char* ini) {
 // Only the worker and the controls panel exchange this snapshot. The game
 // thread only publishes its clock and never waits for the UI.
 struct ShiftHud {
-    int form, charges, capacity, time, next, health;
+    int form, charges, capacity, time, next, health, shield;
 };
 static SRWLOCK g_shiftLock = SRWLOCK_INIT;
 static ShiftHud g_shiftHud = {};
@@ -67,7 +73,8 @@ static void ShiftTick() {
     const ShiftHud hud = {
         g_shift.shifted ? (int)g_driveType : 0, g_shift.charges, g_shift.capacity,
         g_shift.shifted ? ShiftBudget::seconds(g_shift.remaining) : g_shift.waitSeconds(),
-        g_shift.shifted ? 0 : ShiftBudget::seconds(g_shift.nextCharge()), health
+        g_shift.shifted ? 0 : ShiftBudget::seconds(g_shift.nextCharge()), health,
+        g_shift.shifted ? 0 : ShiftBudget::seconds((uint32_t)g_recovery.left)
     };
     AcquireSRWLockExclusive(&g_shiftLock);
     g_shiftHud = hud;

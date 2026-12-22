@@ -31,7 +31,8 @@ Titan as a real game character and drives it with the game's controller, motion,
 | `pad.inc`, `padinput.h` | Controller polling, the four-button Xbox combination and suppression of carried actions |
 | `transfer.h`, `actors.inc`, `entry.inc`, `handoff.inc` | Actor identity, delayed actions, Scout and Titan samples, ground placement and control transfer |
 | `formload.h`, `formload.inc` | Form readiness, queued shift expiry and asynchronous preload |
-| `scout.inc`, `visibility.inc` | Health and visibility of the parked Scout |
+| `scout.inc`, `visibility.inc` | Health, earned regeneration and visibility of the parked Scout |
+| `recovery.inc` | Returning the Scout to the original team, reusing the hit filter for short exit protection and checking the original actor on each game update |
 | `world.inc` | Shared animation bank detection and optional counts of active enemies |
 | `combat.h`, `contact.h`, `combat.inc` | Move power, measured contact, part damage, nape rules and angle feedback |
 | `resilience.h`, `reaction.inc` | Stagger, player resistance, ordinary enemy injuries and pursuit |

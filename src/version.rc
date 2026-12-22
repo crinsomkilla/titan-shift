@@ -1,6 +1,6 @@
 #include <windows.h>
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,1,4,2
+FILEVERSION 1,1,4,3
 PRODUCTVERSION 1,1,4,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0
@@ -12,8 +12,8 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "FileDescription", "Titan Shift - Combat v2 (A.O.T. 3 PC)"
-      VALUE "FileVersion", "1.1.4.2"
+      VALUE "FileDescription", "Titan Shift - Combat v2.1 (A.O.T. 3 PC)"
+      VALUE "FileVersion", "1.1.4.3"
       VALUE "InternalName", "TitanShift"
       VALUE "OriginalFilename", "dinput8.dll"
       VALUE "ProductName", "Titan Shift"
