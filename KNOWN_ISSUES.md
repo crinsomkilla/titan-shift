@@ -4,6 +4,10 @@ Version 1.1.4. Pick one and send a fix.
 
 ## Bugs
 
+- **Combat v2.2 testing** — A previous build had a report of a startup crash followed by a successful restart. The cause is unknown. See the [log instructions](COMBAT.md#diagnose-a-startup-crash). Keep the previous log before restarting again.
+- **Hit detection and captions** — The move list describes combat effects. Actual animations and limb tracking vary by character and weapon. Missing limb data can still allow one assisted close hit. Record the [button, form and clip](COMBAT.md#check-a-hitbox) for a mismatch.
+- **Slow travel** — Loader priority changes alone did not give an obvious improvement in one player report. The [v2.2 comparison](COMBAT.md#test-mission-and-fast-travel-loading) needs matched trips on Windows. No speedup has been established.
+
 - **Sound jumps from ear to ear and cuts in and out** when running as a big Titan. Cause found: the game keeps its
   "ears" at the player's feet, so the Titan's footsteps play right beside them. A fix is written but has never run in
   the game: section "the ears" in `src/dllmain.cpp` (development builds only, script command `ears 45`). Someone needs

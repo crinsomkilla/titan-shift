@@ -58,6 +58,107 @@ static void eligible() {
     bad.refuse = true;
     group.restore();
     assert(group.restoreFailed == 1 && bad.closed);
+
+    // The old release stopped scanning at 16. Count already-normal and
+    // excess named workers, but bound retained handles and never double-set.
+    Worker pool[70] = {};
+    NormalPriority<FakeApi> many;
+    many.beginScan();
+    for (auto& w : pool) {
+        w = {-1,true,true};
+        many.consider(&w);
+    }
+    assert(many.peak == 70 && many.count == 64 && many.skipped == 6);
+    many.beginScan();
+    for (int i=0; i<25; ++i) many.consider(&pool[i]);
+    assert(many.changed == 64 && many.peak == 70 && many.named == 25);
+    many.restore();
+    for (unsigned i=0; i<70; ++i) {
+        assert(pool[i].priority == -1 && pool[i].changes == (i<64 ? 2u : 0u));
+        assert(pool[i].closed == (i<25 ? 2u : 1u));
+    }
+}
+
+struct FakeClock {
+    static uint32_t sample[6];
+    static unsigned at, begins, ends;
+    static bool modern, canBegin, canEnd;
+    static void reset() { at = begins = ends = 0; modern = canBegin = canEnd = true; }
+    static bool supported() { return modern; }
+    static uint32_t sleepUs() { assert(at < 6); return sample[at++]; }
+    static bool begin() { ++begins; return canBegin; }
+    static bool end() { ++ends; return canEnd; }
+};
+uint32_t FakeClock::sample[6] = {15000,14600,400,1200,9000,1100};
+unsigned FakeClock::at, FakeClock::begins, FakeClock::ends;
+bool FakeClock::modern, FakeClock::canBegin, FakeClock::canEnd;
+static void clockTest() {
+    using C = FakeClock;
+    Travel::Timer<C> t;
+    C::reset();
+    t.start(false);
+    C::modern = false;
+    t.start(true);
+    assert(!C::at && !C::begins);
+    C::reset();
+    t.start(true);
+    t.start(true);
+    assert(t.held && t.improved && t.before == 14600 && t.after == 1200);
+    t.stop(); t.stop();
+    assert(!t.held && C::begins == 1 && C::ends == 1);
+    C::reset(); t = {};
+    C::canBegin = false;
+    t.start(true); t.stop();
+    assert(t.requestFailed && !C::ends && !t.held);
+    C::reset(); t = {};
+    C::canEnd = false;
+    t.start(true); t.stop();
+    assert(t.restoreFailed && t.held);
+    C::canEnd = true; t.stop();
+    assert(!t.held && C::ends == 2);
+    C::reset(); t = {};
+    C::sample[3] = 9000;
+    t.start(true);
+    assert(!t.held && !t.improved && C::ends == 1);
+    C::reset(); t = {};
+    C::sample[0] = 1560;
+    t.start(true);
+    assert(!C::begins && !t.held);
+}
+
+static void streams() {
+    using namespace Travel;
+    const uint64_t mb = 1ull<<20;
+    ReadMonitor io;
+    for (int i=0; i<4; ++i) assert(!io.record(i*250,false,true,i*mb));
+    assert(io.record(1000,true,true,4*mb) && io.window.reason == Reads);
+    assert(io.record(1250,true,true,4*mb,600,true));
+    assert(io.record(1500,true,true,4*mb,1000,true));
+    assert(io.window.reason == (Reads|Copies) && io.copyTotal == 400);
+    assert(!io.record(1750,false,true,4*mb,1400,true));
+    io = {};
+    assert(!io.record(0,true,true,0,UINT32_MAX-30,true));
+    assert(io.record(250,true,true,0,225,true)); // 32-bit submit count wraps
+    assert(io.window.reason == Copies && io.copyTotal == 256);
+    assert(!io.record(500,true,false,0,700,true));
+    assert(!io.record(750,true,true,0,701,true)); // rejected pause is not a lead-in
+    io = {};
+    assert(!io.record(0,true,true,0));
+    for (uint32_t i=1; i<=180; ++i) assert(io.record(i*250,true,true,0,i*500,true) == (i>1));
+    assert(!io.record(45500,true,true,0,91000,true));
+    assert(io.window.timedOut);
+    assert(!io.record(47500,true,true,0,93000,true));
+    assert(!io.record(47750,true,true,0,94000,true));
+    assert(!io.record(48000,false,true,0,95000,true));
+    assert(io.record(48250,true,true,0,96000,true));
+    ScoutGap gap;
+    assert(!gap.frame(0,true,true,true) && !gap.frame(4000,false,true,false)); // title
+    assert(!gap.frame(4250,true,true,true));
+    assert(!gap.frame(4500,true,true,false));
+    assert(gap.frame(18000,false,true,false) && gap.duration == 14000 && gap.helped);
+    assert(!gap.frame(18250,true,true,true) && !gap.frame(19000,true,false,false));
+    assert(!gap.frame(20500,false,true,false)); // a pause invalidates the estimate
+    assert(!gap.frame(20750,true,true,false) && gap.frame(24000,false,true,false) && !gap.helped);
 }
 
 static void timing() {
@@ -103,6 +204,8 @@ static void timing() {
 
 int main() {
     eligible();
+    clockTest();
+    streams();
     timing();
-    std::puts("PASS: opt-in travel comparisons, eligible Windows loaders, bounded timing and priority restoration");
+    std::puts("PASS: travel comparisons, rolling IO/copy signals, timer probes, Scout gaps and bounded priority restoration");
 }

@@ -1,31 +1,38 @@
-# Titan Shift Combat v2.1 for Windows PC
+# Titan Shift Combat v2.2 for Windows PC
 
 A mod for A.O.T. 3 / Attack on Titan 3 that lets you transform into the Titan shifters, with their own moves,
 animations, camera scene and lightning. It is now open source.
 
 **[Download the player source ZIP](https://github.com/crinsomkilla/titan-shift/archive/refs/heads/combat-overhaul.zip)** · **[Install, playtest and roll back](COMBAT.md)**
 
-Use **LS + RS + LB + RB** together on an Xbox controller connected to your PC. F10 also works.
-Combat v2.1 keeps moving shifts, 90 seconds of active time, distinct attacks and rear nape contact.
-It adds [Scout healing and a short exit shield](COMBAT.md#returning-to-your-scout). Colossals disperse in steam by default.
-These exit changes still need testing in A.O.T. 3.
+On Windows PC, press **LS + RS + LB + RB** together on an Xbox controller or press **F10**. Your 90-second transformations, cooldowns, moving shifts and [Scout healing and exit shield](COMBAT.md#returning-to-your-scout) carry over.
 
-**Loading screens** — Both v2 and v2.1 include an experimental option for mission entry, fast travel and area changes.
-Close the game, set `Mode=2` under `[Loading]` in `TitanShift\TitanShift.ini` and restart for automatic use.
-See [how to check whether it helps](COMBAT.md#test-mission-and-fast-travel-loading).
+**Combat v2.2** follows moving hands, feet, bites and charges more closely. A tracked miss stays a miss. Changing LT alone no longer queues another attack. See the [move list guide](COMBAT.md#read-the-move-list) for what the labels mean.
+
+**Loading screens** cover mission entry, fast travel and area changes. Already using `Mode=2` under `[Loading]`? Keep it. In this build you can [compare trips with F5](COMBAT.md#test-mission-and-fast-travel-loading) without changing modes. The experiment starts off on a fresh install. A speedup has yet to be measured in game.
+
+This is a single-player test build. It has passed standalone tests and Windows x64 cross-compilation. It still needs a Windows playtest in A.O.T. 3.
 
 **Upstream release**
 https://www.nexusmods.com/attackontitan3/mods/24
 
 ## Build on Windows
 
-1. Extract the player ZIP into a **new empty folder**. Keep the game closed. The ZIP contains the source, Visual Studio project, tuning data, documentation and licence. No PowerShell script, injector or prebuilt DLL is needed.
-2. Open **Visual Studio Community** with **Desktop development with C++** installed. Choose **File → Open → Project/Solution** and select `TitanShift.vcxproj`.
-3. Choose **Release** and **x64**, then **Build → Build Solution** (Ctrl+Shift+B). Look for `release\dinput8.dll` in the extracted folder.
+1. Close A.O.T. 3. Extract the player ZIP to a new folder and open the folder that contains `TitanShift.vcxproj`.
+2. Open that project in **Visual Studio Community** with the **Desktop development with C++** workload. The project has one configuration, **Release x64**. Press **Ctrl+Shift+B**.
+3. Back up your working DLL, mod settings and save. After a successful build, copy only `release\dinput8.dll` beside `AOT3.exe` to update a normal Titan Shift installation. Leave `TitanShift\TitanShift.ini` and `pace.bin` in place. For a first install or a different mod loader, follow the [installation steps](COMBAT.md#update-your-working-copy).
 
-If you have only the [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/), open **Developer Command Prompt for VS** in the extracted folder and run `msbuild TitanShift.vcxproj /p:Configuration=Release /p:Platform=x64`.
+### One command from a terminal
 
-Back up the working mod and your save first. Follow the [installation steps](COMBAT.md#update-your-working-copy) to keep your settings and avoid overwriting a different mod loader.
+In **Developer PowerShell for VS** or **Developer Command Prompt for VS**, run `msbuild .\TitanShift.vcxproj` from the project folder.
+
+From a **regular PowerShell** window in the same folder, this command uses the Visual Studio installer to find MSBuild. It supports Visual Studio Community or Build Tools with the C++ workload installed.
+
+```powershell
+& (& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1) .\TitanShift.vcxproj /m /p:Configuration=Release /p:Platform=x64
+```
+
+Both paths build the same project. No script, administrator access or PowerShell policy change is required.
 
 ## Stay safe
 

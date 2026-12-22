@@ -1,6 +1,8 @@
 // Game-thread bridge for combat.h. All game object reads and writes are inside
 // the caller's fault guard. No new engine addresses or persistent game data.
 static Combat::Rules g_combat;
+static Combat::Windows g_realWindows;
+static Combat::MissTrace g_miss;
 static int g_bodyPercent = 12, g_traceCombat = 0;
 static uint16_t g_specialTypes[64] = {}, g_bossTypes[64] = {};
 
@@ -95,6 +97,8 @@ struct CombatEnemy {
     Combat::State state;
     float height;
     bool boss, ordinary, special;
+    Combat::BodyPoints pose;
+    uint32_t poseBlow, poseSequence;
 };
 static CombatEnemy g_enemies[768] = {}; // two lists of at most 350
 static unsigned EnemyIndex(uint8_t* ctl) {
@@ -153,27 +157,50 @@ static bool CombatBone(uint8_t* ctl, int slot, Combat::Point root, Combat::Point
     out = q;
     return true;
 }
+static bool Facing(uint8_t* me, float* f);
 static Combat::Sweep SwingPath(uint8_t* me, uint32_t move, float t) {
     static Combat::LimbFrame last = {};
     static LONG id = 0;
     static uint32_t state = 0;
+    static uint32_t sequence = 0;
+    static bool observed = false;
     Combat::LimbFrame frame = {};
     frame.root = CombatPosition(me);
     frame.time = t;
     const bool bite = Combat::BiteMove(move);
+    const bool ram = Combat::RamMove(move);
     const int slot = bite ? 8 : Combat::FootMove(move) ? 16 : 26;
     uint8_t* ctl = *(uint8_t**)(me+0xb00);
-    for (int i=0; i<(bite ? 1 : 2); ++i)
-        frame.valid[i] = CombatBone(ctl, slot+i, frame.root, frame.tip[i]);
+    if (ram) {
+        // A ram makes contact with the front of the body, even with
+        // stationary hands. Follow the moving chest and lower body.
+        float f[2];
+        Combat::Point head;
+        if (Facing(me,f) && CombatBone(ctl,8,frame.root,head)) {
+            const Combat::Point axis = head-frame.root;
+            const Combat::Point front = {f[0]*axis.y*0.14f,0.f,f[1]*axis.y*0.14f};
+            frame.tip[0] = frame.root + axis*0.68f + front;
+            frame.tip[1] = frame.root + axis*0.27f + front;
+            frame.valid[0] = frame.valid[1] = axis.y > 100.f;
+        }
+    } else {
+        for (int i=0; i<(bite ? 1 : 2); ++i)
+            frame.valid[i] = CombatBone(ctl, slot+i, frame.root, frame.tip[i]);
+    }
     const bool same = id == g_blowId && state == g_run.seen;
-    const float end = g_run.open && t > g_run.w1 ? t : g_run.w1;
-    const Combat::Sweep path = Combat::ClipSwing(same ? last : frame, frame, g_run.w0, end);
+    const bool carried = ram || bite || Combat::MoveFor(move) == Combat::Grapple;
+    const float end = carried && g_run.open && t > g_run.w1 ? t : g_run.w1;
+    Combat::Sweep path = Combat::ClipSwing(same ? last : frame,frame,g_run.w0,end,carried,&g_realWindows);
+    if (!same) observed = false;
+    observed |= path.observed;
+    path.observed = observed;
+    if (!++sequence) ++sequence;
+    path.sequence = sequence;
     id = g_blowId;
     state = g_run.seen;
     last = frame;
     return path;
 }
-static bool Facing(uint8_t* me, float* f);
 // The controls panel reads a short text cue, never a character pointer.
 // Refresh the angle on the chosen enemy's own update. No aim or AI changes.
 static SRWLOCK g_guideLock = SRWLOCK_INIT;
@@ -286,14 +313,22 @@ static bool CombatHit(const CombatTarget& t, const CombatBlow& attack, bool land
     const bool repeat = e->state.seen(attack.source, attack.id);
     if (repeat && (attack.source != Melee || e->state.followThrough != attack.id)) return false;
     const BodyPoints body = EnemyBody(*e);
+    BodyMotion motion = {};
+    if (attack.source == Melee && attack.path.sequence) {
+        if (e->poseBlow == attack.id && e->poseSequence+1 == attack.path.sequence)
+            motion = Movement(e->pose,body);
+        e->pose = body;
+        e->poseBlow = attack.id;
+        e->poseSequence = attack.path.sequence;
+    }
     const Contact hit = Locate(body, attack.path, attack.origin, attack.heading,
-                               attack.reach, attack.source, attack.move, attack.kind, attack.form == 700);
-    // Reserve range-only assistance for the actual impact frame. Otherwise
-    // the first frame of the windup consumes a hit before the hand arrives.
-    if (!land && (!hit.measured || !attack.path.inWindow)) return false;
+                               attack.reach, attack.source, attack.move, attack.kind, attack.form == 700,motion,
+                               g_traceCombat && attack.source == Melee ? &g_miss : nullptr);
+    const Point dir = body.root-attack.origin;
+    if (attack.source == Melee && !hit.measured && !hit.weapon &&
+        AssistScore(attack.path,land,dir,attack.heading,attack.reach) < 0.f) return false;
     const bool neck = hit.nape && hit.measured && attack.path.inWindow;
     if (repeat && !neck) return false;
-    const Point dir = body.root-attack.origin;
     const float rear = Rear(body.forward.x, body.forward.z, dir.x, dir.z);
     const bool tough = NeedsOpening(body.height, e->boss, e->special, g_combat);
     const Impact input = {attack.id, now, attack.source, attack.move, hit.zone, attack.kind,
@@ -319,10 +354,10 @@ static bool CombatHit(const CombatTarget& t, const CombatBlow& attack, bool land
     if (result.broken || result.phase)
         EffAsk(1031,p[0],p[1],p[2],0.f,(std::min)(0.85f,body.height/3000.f),0,1400);
     if (g_traceCombat)
-        CombatLog("combat: type=%u cm=%.0f tough=%d boss=%d form=%d move=%u action=%u blow=%u mode=%d contact=%s measured=%d neckCm=%.0f rear=%.2f part=%s power=%d lostHP=%.1f break=%d open=%u phase=%d finish=%d",
+        CombatLog("combat: type=%u cm=%.0f tough=%d boss=%d form=%d move=%u action=%u blow=%u mode=%d contact=%s measured=%d weapon=%d neckCm=%.0f rear=%.2f part=%s power=%d lostHP=%.1f break=%d open=%u phase=%d finish=%d",
             (unsigned)t.type, body.height, (int)tough, (int)e->boss, attack.form, attack.moveId,
             attack.action, attack.id, (int)attack.source, kCombatText[1+hit.zone],
-            (int)hit.measured, hit.neckMiss, rear, kCombatText[1+result.zone], result.points,
+            (int)hit.measured, (int)hit.weapon, hit.neckMiss, rear, kCombatText[1+result.zone], result.points,
             loss, (int)result.broken, left, e->state.phases, (int)result.finish);
     return true;
 }

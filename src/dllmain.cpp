@@ -2697,22 +2697,8 @@ static volatile float g_scrDeg = 0.f;
 
 // ---------------------------------------------------------------- attacks with the form's own animations (NOTES 44)
 // Every press of an attack key starts one of the form's own attack states at once. The state's hit window (node+0xF8 list, seconds at +0x24 / +0x28 of each entry) comes from the bank itself;
-// in the middle of that window everything hostile in front of the Titan and within his reach is struck. One more press during a blow is remembered and follows it (combo).
-struct AtkMove { int vk; const char* key; const char* name; int kind; uint32_t ids[6]; };
-static const int kMoves = 20;
-struct FormAtk { int type; float reach; AtkMove m[kMoves]; };
-static const FormAtk kAtk[] = {
-#include "attacks.inc"
-};
-// What a blow does when the bank does not say it (or not well enough), by clip so that the game's own weapon twins of a state are covered too. mode 0: whatever the body or the weapon sweeps, 1: a shot along the heading,
-// 2: everything around. weapon / make: the clip forms this weapon from `make` s on unless it is in his hand already.
-struct HitInfo { int type, clip; float w0, w1; int mode; float reach; int wpn; float make; int drop; };      // drop: weapons that leave his hands in this clip (1 hammer, 2 sword, 4 crossbow); the clips dissolve them, but only the AI's own script takes the flag away
-static const HitInfo kHit[] = {
-#include "hits.inc"
-};
-// A clip number is a place in the form's OWN animation set: 115985 is the War Hammer's leaping strike and the Female's punch. Builds 151-159 looked them up without the form, so every other form struck, and started its clips, at the War Hammer's times.
-// A row may also name a state (its id) instead of a clip: the Beast's pick-ups and the throws they lead into carry the same clip number. w0 < 0: nothing is struck in this state, the blow comes in the one that follows it.
-static const HitInfo* HitOf(int type, int clip, uint32_t id = 0) { const HitInfo* r = nullptr; for (const HitInfo& h : kHit) if (h.type == type) { if (id && (uint32_t)h.clip == id) return &h; if (h.clip == clip) r = &h; } return r; }
+// the active hand, foot or body is sampled over that window. One more press during a blow is remembered and follows it (combo).
+#include "attackstate.inc"
 // The War Hammer Titan's weapon: the game keeps one flag byte per weapon in the character's effect record (controller+2E8h, +C2h + AAh hammer / ABh sword / ACh crossbow) and swaps stand, walk, fall.. for armed twins by it.
 static volatile LONG g_wpn = 0;                             // 0 bare hands, 1 hammer, 2 sword, 3 crossbow
 static void WpnTick(uint8_t* ctl, int type) {
@@ -2747,24 +2733,6 @@ static bool PoiseTick(int type) {
 }
 static volatile LONG g_scrKey = 0;                          // script: 1.. = row of the form's move table (light / heavy / special = the first row of that kind, "ability <n>")
 static volatile LONG g_atkForce = 0;                        // script "atkanim <id>": the next blow plays this state instead
-static volatile LONG g_strikeOn = 1;                        // 0: only the game's own hit detection (script "strikes 0")
-struct AtkRun { bool on; uint32_t id; DWORD t0; float w0, w1; bool hit; int kind; uint32_t seen; DWORD start; float virt, lastClip, still, stop; int total; bool froze; float near_, side; bool dropped, none, open, hid, roar; };      // none: nothing is struck in this state (picks something up, winds up)
-static AtkRun g_run = {};
-static int g_want = 0, g_comboIx[kMoves + 1] = {}; static volatile LONG g_moveHot = -1;      // row of the blow being played, for the controls panel
-
-static bool g_winOpen = false;                               // the state NodeWindow looked at last strikes until it ends (charges, falls)
-static bool NodeWindow(uint8_t* node, float* w0, float* w1) {
-    g_winOpen = false;
-    __try {
-        uint8_t* l = *(uint8_t**)(node + 0xf8); if (!l) return false;
-        uint8_t** b = *(uint8_t***)(l + 8); uint8_t** e = *(uint8_t***)(l + 0x10); if (!b || e <= b || e - b > 64) return false;
-        float lo = 1e9f, hi = -1.f;
-        for (; b != e; ++b) { const float a = *(float*)(*b + 0x24); float z = *(float*)(*b + 0x28); if (z - a > 5.f) z = -1.f; if (a >= 0.f && z < 0.f) g_winOpen = true; if (a >= 0.f && a < lo) lo = a; if (z > hi) hi = z; }
-        if (lo > 1e8f) return false;
-        *w0 = (std::max)(lo, 0.02f); *w1 = hi > lo ? hi : lo + 0.3f; return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
 // A real roar: action 0Fh of a state (the din that makes everybody cover his ears) says from when to when he roars. Every form has two: clip 115070 (its ordinary roar) and clip 116547 (the great one, with a shock wave).
 static volatile LONG g_roarAsk = 0, g_roarOn = 1;            // state he roars in as soon as he is free to; script "roar 0|1": whether he roars by himself when he has come
 static bool NodeRoar(uint8_t* node, float* w0, float* w1) {
@@ -2781,7 +2749,6 @@ static uint32_t RoarState(int group) {                       // the great roar o
     return small_;
 }
 
-#include "contact.h"
 static int g_aggroMeters = 65;
 static bool CombatReactionsEnabled() { return g_drive && g_transformed && !g_scene && !g_sceneCut && !g_tfBusy; }
 // Game updates can post a diagnostic without waiting for disk or the worker.
@@ -2826,10 +2793,7 @@ static bool FlyAdd(const CombatTarget& t, const CombatBlow& attack, float distan
 }
 
 static bool InFlightPath(const CombatBlow& attack, Combat::Point delta) {
-    const float along = Combat::Dot(delta,attack.heading);
-    const float miss = fabsf(delta.x*attack.heading.z - delta.z*attack.heading.x);
-    const float width = attack.source == Combat::Volley ? 900.f + along*0.40f : 350.f + along*0.05f;
-    return along > 0.f && along <= attack.reach && miss <= width && fabsf(delta.y) < 4000.f;
+    return Combat::FlightPath(attack.source,delta,attack.heading,attack.reach);
 }
 static void FlyTick(uint8_t* me) {
     if (!g_flyN) return;
@@ -2859,62 +2823,7 @@ static void FlyTick(uint8_t* me) {
     }
 }
 
-// One shared resolver for melee, aimed shots, radial attacks, hail and throws.
-// A sweep can span several frames but each enemy takes it only once.
-static int StrikeAround(uint8_t* me, float reach, int mode, const float* head, bool land, float clipTime) {
-    if (!(reach > 0.f) || mode < 0 || mode > 4) return 0;
-    int n = 0;
-    __try {
-        CombatBlow attack = {};
-        attack.id = (uint32_t)g_blowId;
-        attack.source = (Combat::Source)mode;
-        attack.move = Combat::MoveFor(g_run.id);
-        attack.kind = g_run.kind;
-        attack.form = BaseOf(CharType(me));
-        attack.action = g_attackId;
-        attack.moveId = g_run.id;
-        attack.berserk = Berserk();
-        attack.origin = CombatPosition(me);
-        attack.heading = {head[0],0.f,head[1]};
-        attack.reach = reach;
-        if (mode == Combat::Melee) {
-            attack.path = SwingPath(me, g_run.id, clipTime);
-            float f[2];
-            if (Facing(me,f)) attack.heading = {f[0],0.f,f[1]};
-        }
-        uint8_t* pool = *(uint8_t**)(me+0xae0);
-        if (!pool) return 0;
-        CombatTarget first = {};
-        float firstD = 1e9f;
-        g_run.near_ = 1e9f;
-        for (int li=0; li<2; ++li) {
-            uint8_t* list = *(uint8_t**)(pool+8*li);
-            if (!list) continue;
-            const uint64_t count = *(uint64_t*)(list+0xaf0);
-            if (count > 350) continue;
-            for (uint64_t i=0; i<count; ++i) {
-                uint8_t* ch = *(uint8_t**)(list+8*i);
-                CombatTarget t;
-                if (ch == me || !EnemyTarget(ch,t)) continue;
-                const Combat::Point delta = CombatPosition(ch)-attack.origin;
-                const float d = sqrtf(delta.x*delta.x+delta.z*delta.z);
-                const float cosine = d > 1.f ? Combat::Dot(delta,attack.heading)/d : 1.f;
-                if (d < g_run.near_) { g_run.near_ = d; g_run.side = cosine; }
-                if (mode == Combat::Area) {
-                    if (d <= reach && fabsf(delta.y) < 4000.f && CombatHit(t,attack)) ++n;
-                } else if (mode == Combat::Melee) {
-                    if (d <= reach && fabsf(delta.y) < 2500.f && (cosine >= 0.2f || d <= 0.25f*reach)
-                        && CombatHit(t,attack,land)) ++n;
-                } else if (InFlightPath(attack,delta)) {
-                    if (mode == Combat::Volley) { if (FlyAdd(t,attack,d)) ++n; }
-                    else if (d < firstD) { first = t; firstD = d; }
-                }
-            }
-        }
-        if (first.ch && (mode == Combat::Throw ? FlyAdd(first,attack,firstD) : CombatHit(first,attack))) ++n;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return n;
-}
+#include "strikegroup.inc"
 
 // The heading of a blow (NOTES 45). It is chosen once, when the button is pressed: the held movement keys, else straight ahead. Only a Titan that already stands roughly in that direction bends it.
 // The game is never given a target: it would drag and spin the form towards it all through the blow.
@@ -2997,7 +2906,16 @@ static void AskDone(uint8_t* slot0, bool force) {          // every frame: the r
     __try {
         const bool taken = slot0 && *(uint64_t*)(slot0 + 0x98) == 0;
         if (!force && !taken && GetTickCount() - g_openT < 400) return;
-        if (!taken && slot0) { *(uint64_t*)(slot0 + 0x98) = 0; static int told = 0; if (told < 60) { told++; Log("request for state %u was ignored in state %u (clock %.2f)", g_openId, *(uint8_t**)slot0 ? **(uint32_t**)slot0 : 0, *(float*)(slot0 + 0x80)); } }
+        if (!taken && slot0) {
+            *(uint64_t*)(slot0+0x98) = 0;
+            if (g_run.on && !g_run.seen && g_run.id == g_openId) g_run.rejected = true;
+            static int told = 0;
+            if (told < 60) {
+                ++told;
+                CombatLog("request for state %u was ignored in state %u (clock %.2f)",
+                    g_openId,*(uint8_t**)slot0 ? **(uint32_t**)slot0 : 0,*(float*)(slot0+0x80));
+            }
+        }
         AskShut();
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     g_openW = nullptr;
@@ -3082,130 +3000,7 @@ static void PaceWrite(uint8_t* slot0, float dt) {
         *(float*)(slot0 + 0x54) = k; lset = k; g_paceSlot = slot0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
-static float WindPace(int type, int kind, float w0, float w1, bool whole = false) {          // speed that brings the blow down after a fixed time
-    const float at = w0 + (w1 - w0) * 0.35f; const bool col = BaseOf(type) == 700;
-    if (kind == 4) return 1.0f; if (kind == 5) return 2.4f; if (type == 780) { const float want = kind == 1 ? 0.42f : kind == 2 ? 0.75f : 0.95f, k = at / want; return k < 1.f ? 1.f : k > 2.1f ? 2.1f : k; }
-    const float want = col ? (kind == 1 ? 3.0f : 4.0f) : kind == 1 ? 0.60f : kind == 2 ? 0.95f : 1.30f, k = at / want, top = col ? 2.6f : whole ? (std::max)(1.35f, (std::min)(2.2f, at / 2.6f)) : kind == 1 ? 1.45f : 1.35f;      // whole: a state that cannot begin late (the throw after a pick-up)
-    return k < 1.f ? 1.f : k > top ? top : k;
-}
-static const FormAtk* AtkOf(int type) { int t = BaseOf(type); if (t == 780 && g_wpn) t = 7800 + (int)g_wpn; for (const FormAtk& f : kAtk) if (f.type == t) return &f; return nullptr; }
-
-struct WinPatch { float* w; float a, b; };
-static std::vector<WinPatch> g_barPatch;                     // also in g_gravPatch, which puts everything back at the end
-static void BarsOn(bool on) { for (const WinPatch& p : g_barPatch) __try { p.w[0] = on ? p.a : 1e9f; p.w[1] = on ? p.b : 1e9f; } __except (EXCEPTION_EXECUTE_HANDLER) {} } static volatile LONG g_barsOn = 0;
-static bool AttackStart(uint8_t* slot0, uint8_t* me, int kind) {                  // kind: 1.. = row of the move table
-    const int type = BaseOf((int)*(uint16_t*)(me + 0x44));
-    const FormAtk* f = NativeGroup(type) != 101 ? AtkOf(type) : nullptr;
-    uint32_t id = (uint32_t)g_atkForce; const int row = kind - 1; kind = 1; const bool first = row < 0 && g_roarAsk; if (first) { id = (uint32_t)InterlockedExchange(&g_roarAsk, 0); kind = 4; }
-    if (f && row >= 0 && row < kMoves && f->m[row].ids[0]) {
-        const AtkMove& m = f->m[row]; kind = m.kind; int n = 0; while (n < 6 && m.ids[n]) n++;
-        static DWORD last[kMoves] = {}; if (GetTickCount() - last[row] > 2500) g_comboIx[row] = 0; last[row] = GetTickCount();          // a combo starts with its first blow again after a pause
-        if (!id) id = m.ids[g_comboIx[row]++ % n];
-    }
-    if (!id) { if (f || first) return false; id = 2010125; }                                // ordinary Titan set: reach and grab
-    const uint64_t t = FindTransitionTo(slot0, id);
-    if (!t) { Log("attack: no way into state %u from here", id); return false; }
-    if (f && row >= 0 && row < kMoves && !strcmp(f->m[row].name, "Berserk")) BerserkStart();
-    float w0 = 0.45f, w1 = 0.9f; const HitInfo* hi = nullptr; __try { hi = HitOf(type, *(int*)(*(uint8_t**)(t + 0xd8) + 4), id); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    bool none = false; if (hi) { w0 = hi->w0; w1 = hi->w1; none = w0 < 0.f; } else if (!NodeWindow(*(uint8_t**)(t + 0xd8), &w0, &w1)) none = f && kind < 4; if (none) { w0 = 1.5f; w1 = 1.6f; }
-    float r0 = 0.f, r1 = 0.f; const bool roar = kind == 4 && NodeRoar(*(uint8_t**)(t + 0xd8), &r0, &r1); if (roar) { w0 = r0; w1 = r1; none = false; if (type != 780 && r0 > 1.45f) g_askStart = r0 - 1.35f; }      // he breathes in for a good second, no longer (the War Hammer Titan makes her weapon first)
-    if (w0 > (BaseOf(type) == 700 ? 40.f : 12.f)) { w0 = 0.6f; w1 = 1.2f; }
-    if (kind == 5) g_askStart = w0 - 2.35f;                                         // a weapon forms: from the first spark on
-    else if (BaseOf(type) != 700 && !g_atkForce && kind != 4 && !none) {                                  // very long wind-ups (the War Hammer's special strikes 5.8 s into its clip): begin late enough that the blow lands in time
-        const bool wh = type == 780; const float at = w0 + (w1 - w0) * 0.35f, want = wh ? (kind == 1 ? 0.55f : kind == 2 ? 0.90f : 1.25f) : kind == 1 ? 1.0f : kind == 2 ? 1.6f : 2.6f, full = at - want * (wh ? 2.1f : 1.35f), late = hi && hi->make > 0.f && g_wpn != hi->wpn ? (std::min)(full, hi->make) : full; if (late > 0.15f) g_askStart = late;
-    }
-    if (first) { BarsOn(true); g_barsOn = 1; } else if (g_barsOn) { g_barsOn = 0; BarsOn(false); }
-    AskT(slot0, t);
-    if (!++g_attackId) ++g_attackId;
-    g_run = { true, id, GetTickCount(), w0, w1, false, kind, 0, GetTickCount(), 0.f, -1.f, 0.f, 0.f }; g_run.none = none; g_run.open = !hi && !none && !roar && g_winOpen; g_run.roar = roar; g_runOn = 1; InterlockedIncrement(&g_blowId); g_pace = none ? 1.6f : roar && type == 780 ? 1.7f : WindPace(type, kind, w0, w1); g_moveHot = row;
-    g_glide[0] = g_vel[0]; g_glide[1] = g_vel[1]; g_glideT = 0.f;
-    g_atkActive = 1; g_atkSavedTeam = -1;                                              // he is the Titans' enemy all the time (DriveOn)
-    const bool shot = hi && (hi->mode == 1 || hi->mode >= 3), aim = ChooseHeading(me, kind >= 4 || (hi && hi->mode == 2) ? 0.f : shot ? 25000.f : (hi ? hi->reach : f ? f->reach : 1500.f) * 1.5f, shot); g_lunge = kind >= 4 || none || hi && hi->mode ? 0.f : (f ? f->reach : 1500.f) * (g_camRun || g_speedNow > 1500.f ? 0.85f : 0.50f);
-    Log(none ? "attack: %s, state %u, the blow follows later (%.1f, %.1f), speed %.2f%s" : "attack: %s, state %u, hit window %.2f - %.2f s, speed %.2f%s", row >= 0 && row < kMoves && f && f->m[row].ids[0] && !g_atkForce ? f->m[row].name : roar ? "Roar" : "test", id, w0, w1, g_pace, aim ? ", aimed at a Titan" : "");
-    return true;
-}
-static bool g_locoBreak = false;                             // the recovery after a blow may be cut short by walking off
-static int g_redoN = 0; static volatile DWORD g_redoT = 0;      // a weapon change that a fall broke off (the old weapon is dissolved, the new one not made yet) begins again as soon as he stands; at most twice (NOTES 57)
-static void AttackEnd(uint8_t* me) {
-    if (g_barsOn) { g_barsOn = 0; BarsOn(false); }
-    if (g_run.on && g_run.kind == 5) { if (g_run.hit) g_redoN = 0; else if (g_run.seen && g_redoN < 2) { g_redoN++; g_redoT = GetTickCount() + 2500; } }
-    g_run.on = false; g_runOn = 0; g_pace = 1.f; g_headDone = true; g_moveHot = -1;
-    if (g_atkActive) {                                          // the Scout always stands on the same side as his Titan: the blows of the form really hurt everything on the other side
-        g_atkActive = 0; ClearTarget(me);
-        if (g_atkSavedTeam >= 0) { SetTeam(me, g_atkSavedTeam); if (g_playerChar) SetTeam(g_playerChar, g_atkSavedTeam); }
-        g_atkSavedTeam = -1;
-    }
-}
-// Once per frame for the driven Titan. Returns true while a blow is being played (the stick is ignored then).
-static bool AttackFrame(uint8_t* slot0, uint8_t* me, float dt, bool moveHeld, bool staggered) {
-    FlyTick(me);
-    static uint32_t was = 0; uint32_t down = 0; const bool focus = GameHasFocus(), kl = g_scrAttack != 0; uint32_t pad = PadDown(); if (pad & PB_L3) pad = 0;
-    if (const FormAtk* f = AtkOf((int)*(uint16_t*)(me + 0x44))) for (int i = 0; i < kMoves && f->m[i].vk; i++) { const bool kb = focus && (GetAsyncKeyState(LayoutVk(f->m[i].vk)) & 0x8000); if (kb || PadHit(pad, f->m[i].vk) || (i == 0 && kl)) { if (kb) g_padUi = 0; down |= 1u << i; if (!(was & (1u << i))) g_want = i + 1; } }
-    was = down;
-    if (staggered) {
-        if (g_run.on) AttackEnd(me);
-        g_want = 0;
-        return false;
-    }
-    const LONG sk = InterlockedExchange(&g_scrKey, 0); if (sk > 0) g_want = (int)sk; else if (sk < 0) { const FormAtk* f = AtkOf((int)*(uint16_t*)(me + 0x44)); for (int i = 0; f && i < kMoves && f->m[i].vk; i++) if (f->m[i].kind == -sk) { g_want = i + 1; break; } if (!f) g_want = 1; }
-    if (g_jumping) { if (g_run.on) AttackEnd(me); return false; }                       // a blow asked for in the air follows the landing
-    if (!g_run.on) {
-        if (g_roarAsk) return AttackStart(slot0, me, 0);
-        if (g_redoT && !g_want) {
-            uint8_t* n0 = *(uint8_t**)slot0; const int c0 = n0 ? *(int*)(n0 + 4) : 5050; if ((int)(GetTickCount() - g_redoT) > 0) g_redoT = 0;
-            else if (c0 != 5050 && !((c0 == 5055 || c0 == 5065) && ClipT(slot0) < 0.3f)) { g_redoT = 0; if (const FormAtk* f = AtkOf((int)*(uint16_t*)(me + 0x44))) for (int i = 0; i < kMoves && f->m[i].vk; i++) if (f->m[i].kind == 5) { g_want = i + 1; Log("weapon: the change was broken off, he does it again"); break; } }
-        } else if (g_want) g_redoT = 0;
-        if (!g_want) { if (kl && g_scrAttack) g_want = 1; else return false; }
-        const int k = g_want; g_want = 0;
-        return AttackStart(slot0, me, k);
-    }
-    uint32_t cur = 0; int clip = 0; uint8_t* nd = nullptr;
-    __try { nd = *(uint8_t**)slot0; if (nd) { cur = *(uint32_t*)nd; clip = *(int*)(nd + 4); } } __except (EXCEPTION_EXECUTE_HANDLER) { nd = nullptr; }
-    const bool pending = g_openW != nullptr; const int type = BaseOf((int)*(uint16_t*)(me + 0x44)); const FormAtk* ff = AtkOf(type);
-    const float all = (GetTickCount() - g_run.start) / 1000.f;
-    bool land = false;
-    if (nd && !pending && cur != g_run.seen) {
-        const bool rest = clip >= 5000 && clip < 6000;
-        if (!g_run.seen && cur != g_run.id && rest) { if (all > 0.7f) { Log("attack: state %u was not taken (still in %u)", g_run.id, cur); AttackEnd(me); return false; } return true; }
-        if (g_run.seen && !g_run.hit && !g_run.none && g_run.lastClip >= g_run.w0) land = true;         // the clip ended inside its hit window: the blow counts now
-        const HitInfo* hf = cur != g_run.id && !rest ? HitOf(type, clip, cur) : nullptr;
-        if (hf && (uint32_t)hf->clip == cur) {                                          // the state the pick-up leads into: the throw itself
-            g_run.none = hf->w0 < 0.f; g_run.open = false; g_run.w0 = g_run.none ? 1.5f : hf->w0; g_run.w1 = g_run.none ? 1.6f : hf->w1; g_run.hit = false; g_run.stop = 0.f; g_run.froze = false; InterlockedIncrement(&g_blowId); g_pace = g_run.none ? 1.6f : WindPace(type, g_run.kind, g_run.w0, g_run.w1, true);
-            if (hf->mode) { ChooseHeading(me, hf->mode == 2 ? 0.f : hf->reach, hf->mode != 2); g_lunge = 0.f; } Log("attack: goes on in state %u, hit window %.2f - %.2f s, speed %.2f", cur, g_run.w0, g_run.w1, g_pace);
-        } else if (cur != g_run.id && !rest && !hf) {                                  // a follow-up state: with a hit window of its own it lands its own blow (some blows start in an empty state that leads on at once)
-            float w0, w1; const float gone = (std::max)(0.f, g_run.lastClip);
-            if (NodeWindow(nd, &w0, &w1) && w0 < (BaseOf(type) == 700 ? 40.f : 12.f)) { const bool combo = g_run.hit || land; g_run.w0 = w0; g_run.w1 = w1; g_run.hit = false; g_run.none = false; g_run.open = g_winOpen; g_run.stop = 0.f; InterlockedIncrement(&g_blowId); g_pace = WindPace(type, g_run.kind, w0, w1, true); if (combo) { ChooseHeading(me, (ff ? ff->reach : 1500.f) * 1.5f); g_lunge = (ff ? ff->reach : 1500.f) * 0.45f; } }
-            else if (!g_run.none) { g_run.w0 = (std::max)(0.05f, g_run.w0 - gone); g_run.w1 = (std::max)(0.05f, g_run.w1 - gone); if (g_run.hit || land) g_run.w1 = 0.f; }
-        }
-        g_run.seen = cur; g_run.virt = 0.f; g_run.lastClip = -1.f; g_run.still = 0.f;
-    }
-    if (!g_run.hit) AimFrame(me, dt);
-    float t = 0.f;
-    if (g_run.seen) {                                                                   // time inside the clip; should its clock stand still, the time that ought to have passed
-        const float ct = ClipT(slot0); g_run.virt += dt * g_pace * BerserkSpeed(); g_run.still = ct == g_run.lastClip ? g_run.still + dt : 0.f; g_run.lastClip = ct;
-        t = g_run.still > 0.35f ? (std::max)(ct, g_run.virt) : ct;
-    }
-    if (g_run.stop > 0.f) { g_run.stop -= dt; if (g_run.stop <= 0.f) g_pace = !g_run.hit ? WindPace(type, g_run.kind, g_run.w0, g_run.w1) : BaseOf(type) == 700 ? 2.2f : 1.3f; }         // end of the short freeze on impact: recover briskly
-    const bool out = clip >= 5000 && clip < 6000 && g_run.seen && all > 0.25f;          // back in a standing / walking state: the blow is over (or was knocked out of him)
-    if (!out && g_run.seen && !g_run.hit && !g_run.none && t >= g_run.w0 + (g_run.w1 - g_run.w0) * 0.35f) { g_run.hit = true; land = true; }
-    // the new weapon is there: now, not earlier, the flags of the old ones go (while the game dissolves their models it still looks at them), and the new one counts at once instead of at the end of the clip
-    if (g_run.seen && !g_run.hid && type == 780) if (const HitInfo* hd = HitOf(type, clip, cur)) if (hd->drop) { g_run.hid = true; WpnHide(*(uint8_t**)(me + 0xb00), hd->drop & ~(hd->wpn ? 1 << (hd->wpn - 1) : 0)); }
-    if (g_run.seen && !g_run.dropped && type == 780) if (const HitInfo* hd = HitOf(type, clip, cur)) if (hd->drop && t >= (hd->make > 0.f ? hd->make + 1.30f : hd->w1 + 0.05f)) { g_run.dropped = true; WpnDrop(me, hd->drop, hd->wpn); }
-    {   const HitInfo* hi = HitOf(type, clip, cur); const int mode = hi ? hi->mode : 0; const float reach = (hi ? hi->reach : ff ? ff->reach : 1500.f) * BerserkReach() * g_atkReach; const bool blow = g_strikeOn && g_run.kind < 4 && !g_run.none, sweep = blow && (mode == 0 || mode == 2) && !out && g_run.seen && t >= g_run.w0 - 0.10f && (g_run.open || t <= g_run.w1 + 0.15f);
-        const int n = (sweep || (blow && land)) ? StrikeAround(me, reach, mode, g_head, land, t) : 0; g_run.total += n;
-        if (n && !g_run.froze && mode != 3 && mode != 4) { g_run.froze = true; g_run.stop = g_run.kind == 1 ? 0.06f : 0.10f; g_pace = 0.06f; Shake(FormH() * (g_run.kind == 1 ? 0.010f : 0.018f)); }
-        if (land) {
-            if (!g_run.total && blow && g_run.near_ < 6000.f) Log("attack: blow lands %.2f s after the button (0 hit; the nearest Titan is %.1f m away, %.0f degrees off)", all, g_run.near_ / 100.f, acosf((std::max)(-1.f, (std::min)(1.f, g_run.side))) * 57.3f); else Log("attack: blow lands %.2f s after the button (%d hit)", all, g_run.total);
-            if (!g_run.froze) { g_pace = g_run.kind == 4 ? 1.15f : BaseOf(type) == 700 ? 2.2f : 1.3f; Shake(FormH() * (g_run.kind == 1 || g_run.kind == 5 ? 0.002f : g_run.kind == 4 ? 0.012f : 0.005f)); }
-        }
-    }
-    if (g_run.roar && g_run.seen && !out) { if (t >= g_run.w0 && t < g_run.w1) Shake(FormH() * 0.007f); if (t >= g_run.w0 - 0.15f) g_pace = 1.f; }
-    const bool done = g_run.hit && (g_run.kind != 4 || g_run.roar) && g_run.stop <= 0.f && t > g_run.w1 + 0.10f;           // from here on the next blow, a step or a jump may cut the recovery short
-    if (g_want && (out || done)) { const int k = g_want; g_want = 0; if (AttackStart(slot0, me, k)) return true; }
-    if (out || (!g_run.none && t > g_run.w1 + 6.f) || all > 25.f) { AttackEnd(me); g_locoBreak = false; return false; }
-    if (!done) return true;
-    g_locoBreak = moveHeld; return false;
-}
+#include "attackplay.inc"
 
 // ---------------------------------------------------------------- locomotion with the form's own walk / run states (NOTES 44)
 // The game's Titan AI never stops thinking for the driven Titan: it keeps asking its motion machine for steps, turns and attacks (transition categories 97 / 7 / 19 / 137 / 135 / 96), and it ends a
@@ -3888,7 +3683,9 @@ static void DriveOn() {
     g_driveCtl = ectl; g_driveType = form.controllerType;
     g_playerCtl = pctl; g_playerType = scout.controllerType;
     g_flyN = 0; g_combatNotice = 0;
-    g_driveChar = form.id.ch; g_playerChar = scout.id.ch; g_atkEren = form.id.ch; g_atkTarget = nullptr; g_atkHeld = 0; g_atkActive = 0; g_atkSavedTeam = -1; g_run = {}; g_runOn = 0; g_want = 0;
+    g_driveChar = form.id.ch; g_playerChar = scout.id.ch; g_atkEren = form.id.ch; g_atkTarget = nullptr; g_atkHeld = 0; g_atkActive = 0; g_atkSavedTeam = -1; g_run = {}; g_runOn = 0;
+    g_moveInput = {}; g_moveInput.generation = (uint32_t)g_padGeneration; g_moveHot = -1;
+    for (MoveSequence& combo : g_combos) combo = {};
     g_driveFrames = g_freezeFrames = g_inputFaults = g_pinFrames = g_pinReady = 0;
     g_ringHead = 0;
     g_savedTeam = -1; g_wpn = 0; g_roarAsk = 0; g_aimTgt = nullptr; if (g_driveTeam < 0) g_driveTeam = 0;      // he belongs to the Scouts' side: the Titans fight him, his squad does not
@@ -3912,7 +3709,7 @@ static void RestoreFormTeam() {
 static void DriveOff(bool guard = false) {
     BeginScoutReturn(guard,g_playerCtl);
     LocoRestore(); SlowGate(false); Sleep(30); WakeScout();
-    if (g_paceSlot && g_ownedForm.world == WorldId()) { __try { *(float*)(g_paceSlot + 0x54) = 1.f; } __except (EXCEPTION_EXECUTE_HANDLER) {} } g_paceSlot = nullptr; g_pace = 1.f; g_jmp.ph = 0; g_jumping = 0; g_camRun = 0; g_camAir = 0; g_want = 0; g_run.on = false; g_runOn = 0;
+    if (g_paceSlot && g_ownedForm.world == WorldId()) { __try { *(float*)(g_paceSlot + 0x54) = 1.f; } __except (EXCEPTION_EXECUTE_HANDLER) {} } g_paceSlot = nullptr; g_pace = 1.f; g_jmp.ph = 0; g_jumping = 0; g_camRun = 0; g_camAir = 0; g_moveInput.clear(); g_moveHot = -1; g_run.on = false; g_runOn = 0;
     g_camH = 0.f;
     g_follow = nullptr;
     g_atkHeld = 0; g_atkTarget = nullptr;
@@ -4364,7 +4161,7 @@ static void Card(const char* title, const char* sub, int ix, int n, DWORD ms) {
 }
 // ---- Berserk (NOTES 62): he roars, and for g_bSec seconds he is in a rage: his body steams and crackles (the game's own 3D effects, in the world), he moves and strikes 1.25 times as fast, his blows reach a quarter further
 // and he takes half the damage. The game has no model of its own for this: the "_D" models are empty death placeholders (second hash 0), so nothing is swapped.
-static void BerserkStart() { g_bUntil = (GetTickCount() + (DWORD)g_bSec * 1000u) | 1u; g_bNext = 0; Log("berserk: on for %ld s", (long)g_bSec); Card("BERSERK", "The rage takes him", 0, 0, 2200); }
+static void BerserkStart() { g_bUntil = (GetTickCount() + (DWORD)g_bSec * 1000u) | 1u; g_bNext = 0; CombatLog("berserk: on for %ld s", (long)g_bSec); Card("BERSERK", "The rage takes him", 0, 0, 2200); }
 static void BerserkTick() {                                  // worker thread
     if (!g_bUntil) return; const DWORD now = GetTickCount();
     if (!g_transformed || !g_drive) { g_bUntil = 0; return; }
@@ -4386,6 +4183,10 @@ static bool CombatRow(PanelRow* row, int& pressure, const char*& angle) {
     static const char* const seconds[] = { "HIT","1s","2s","3s","4s","5s","6s","7s","8s","9s","10s" };
     const LONG id = g_combatNotice;
     const LONG remaining = (LONG)(g_noticeUntil-CombatNow());
+    if (remaining > 0 && (id == -1 || id == -2)) {
+        *row = {"MOVE",id == -1 ? "No contact" : "Move unavailable"};
+        return true;
+    }
     if (id <= 0 || id >= (LONG)(sizeof(kCombatText)/sizeof(kCombatText[0])) || remaining <= 0)
         return false;
     const bool open = id == 13 || id >= 17;
@@ -4418,7 +4219,7 @@ static DWORD WINAPI PanelThread(LPVOID) {
             int W, H; POINT org;
             al += on ? 0.12f : -0.25f; al = al > 1.f ? 1.f : al < 0.f ? 0.f : al;
             if (al <= 0.f || !FxTarget(&W, &H, &org)) { if (shown) { ShowWindow(c.wnd, SW_HIDE); shown = false; } Sleep(120); continue; }
-            const int ty = hud.form, ht = ty ? (int)g_moveHot : -1;
+            const int ty = hud.form, ht = ty ? HighlightRow(AtkOf(ty),(int)g_moveHot) : -1;
             const int fm = (int)g_padUi;
             const LONG wp = g_wpn;
             PanelRow result = {};
@@ -4558,23 +4359,19 @@ static void** g_slotPresent1 = nullptr;
 typedef void (STDMETHODCALLTYPE *ExecFn)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 static ExecFn g_origExec = nullptr;
 static void** g_slotExec = nullptr;
-struct QSeen { ID3D12CommandQueue* q; volatile LONG n; int type; };
-static QSeen g_qs[32];
-static volatile LONG g_qCount = 0;
+#include "queuewatch.h"
+static QueueWatch<ID3D12CommandQueue> g_queues;
+static int DescribeQueue(ID3D12CommandQueue* q) {
+    __try { return (int)q->GetDesc().Type; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
 static void STDMETHODCALLTYPE ExecHook(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* l) {
-    const LONG c = g_qCount;
-    int i = 0;
-    for (; i < c; i++) if (g_qs[i].q == q) break;
-    if (i < c) InterlockedIncrement(&g_qs[i].n);
-    else if (c < 32) {
-        int type = -1; __try { D3D12_COMMAND_QUEUE_DESC d = q->GetDesc(); type = (int)d.Type; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        g_qs[c].q = q; g_qs[c].n = 1; g_qs[c].type = type; MemoryBarrier(); InterlockedIncrement(&g_qCount);
-    }
+    g_queues.note(q,DescribeQueue);
     g_origExec(q, n, l);
 }
 static ID3D12CommandQueue* BestQueue() {                       // the direct queue that has executed the most command lists = the one the game renders on
-    ID3D12CommandQueue* best = nullptr; LONG bn = 0;
-    for (int i = 0; i < g_qCount && i < 32; i++) if (g_qs[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT && g_qs[i].n > bn) { bn = g_qs[i].n; best = g_qs[i].q; }
+    ID3D12CommandQueue* best = nullptr; uint32_t bn = 0;
+    for (int i = 0; i < g_queues.count() && i < 32; i++) if (g_queues.slots[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT && g_queues.slots[i].n > bn) { bn = g_queues.slots[i].n; best = g_queues.slots[i].q; }
     return best;
 }
 static volatile LONG g_shotLeft = 0, g_shotGapMs = 300, g_shotIdx = 0, g_shotDiv = 6, g_shotFaults = 0; volatile LONG g_presentCalls = 0;
@@ -4642,7 +4439,7 @@ static bool ShotGrab(IDXGISwapChain* sc, const char* path) {
     if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3))) { Log("shot: no IDXGISwapChain3"); return false; }
     const UINT idx = sc3->GetCurrentBackBufferIndex();
     q = PresentQueue(sc); if (!q) q = BestQueue();            // on the queue of the picture, behind everything that was drawn into it
-    if (FAILED(sc3->GetBuffer(idx, __uuidof(ID3D12Resource), (void**)&bb)) || !q) { Log("shot: no usable back buffer / queue (buffer %p, queue %p, %ld queues seen)", bb, q, (long)g_qCount); if (bb) bb->Release(); sc3->Release(); return false; }
+    if (FAILED(sc3->GetBuffer(idx, __uuidof(ID3D12Resource), (void**)&bb)) || !q) { Log("shot: no usable back buffer / queue (buffer %p, queue %p, %ld queues seen)", bb, q, (long)g_queues.count()); if (bb) bb->Release(); sc3->Release(); return false; }
     q->AddRef();
     const D3D12_RESOURCE_DESC d = bb->GetDesc();
     ID3D12Device* dev = nullptr; bb->GetDevice(__uuidof(ID3D12Device), (void**)&dev);
@@ -4707,27 +4504,34 @@ static void ShotMaybe(IDXGISwapChain* sc) {
 
 static ID3D12CommandQueue* PresentQueue(IDXGISwapChain* sc) {     // the queue this swap chain presents on (NOTES 57); the hooks see every queue the game uses, its address stands in the swap chain object
     static void** of = nullptr; static void** at = nullptr; static ID3D12CommandQueue* is = nullptr; static LONG seen = -1; static int told = 0; void** real = VfxRealChain(sc);      // checked anew for every picture: the game may have made a new swap chain (other resolution, frame generation switched)
-    if (real && real == of) { if (is && at) { __try { if (*at == (void*)is) return is; } __except (EXCEPTION_EXECUTE_HANDLER) {} } else if (seen == g_qCount) return nullptr; }
-    ID3D12CommandQueue* q[32]; int n = 0; for (; n < g_qCount && n < 32; n++) q[n] = g_qs[n].q; of = real; at = nullptr; seen = g_qCount; is = VfxQueueOf(sc, q, n, &at);
+    if (real && real == of) { if (is && at) { __try { if (*at == (void*)is) return is; } __except (EXCEPTION_EXECUTE_HANDLER) {} } else if (seen == g_queues.count()) return nullptr; }
+    ID3D12CommandQueue* q[32]; int n = 0; for (; n < g_queues.count() && n < 32; n++) q[n] = g_queues.slots[n].q; of = real; at = nullptr; seen = g_queues.count(); is = VfxQueueOf(sc, q, n, &at);
     if (told < 12) { told++; ID3D12CommandQueue* b = BestQueue(); Log("pictures: %d queues seen, the picture is presented on %p, the world is drawn on %p%s", n, is, b, !is ? " - not known yet" : is == b ? " - the same one" : " - another one (frame generation)"); } return is;
 }
 static volatile LONG g_scLook = 0;
 static void ScLook(IDXGISwapChain* sc) {                        // script "queuelook": what the swap chain object points at (names of the modules the vtables belong to), and where a known queue stands
     if (!InterlockedExchange(&g_scLook, 0)) return; auto Mod = [](void* p, char* o, size_t n) { HMODULE m = nullptr; char f[MAX_PATH] = ""; if (GetModuleHandleExA(6, (LPCSTR)p, &m) && m) { GetModuleFileNameA(m, f, sizeof(f)); const char* b = strrchr(f, '\\'); _snprintf_s(o, n, _TRUNCATE, "%s+%llx", b ? b + 1 : f, (unsigned long long)((uint8_t*)p - (uint8_t*)m)); return true; } o[0] = 0; return false; };
     char t[160]; Mod(*(void**)sc, t, sizeof(t)); DXGI_SWAP_CHAIN_DESC d = {}; sc->GetDesc(&d); Log("sclook: swap chain %p vtable %s, %ux%u, %u buffers, flags %x, effect %d, window %p (game %p), thread %lu", sc, t, d.BufferDesc.Width, d.BufferDesc.Height, d.BufferCount, d.Flags, (int)d.SwapEffect, d.OutputWindow, g_gameWnd, GetCurrentThreadId());
-    for (int i = 0; i < g_qCount && i < 32; i++) { Mod(*(void**)g_qs[i].q, t, sizeof(t)); D3D12_COMMAND_QUEUE_DESC q = g_qs[i].q->GetDesc(); Log("sclook: queue %d %p type %d priority %d flags %x, %ld lists, vtable %s", i, g_qs[i].q, (int)q.Type, (int)q.Priority, (unsigned)q.Flags, (long)g_qs[i].n, t); }
-    for (int i = 1; i < 400; i++) { void* p = nullptr; __try { p = ((void**)sc)[i]; if ((uintptr_t)p < 0x10000 || ((uintptr_t)p & 7) || (uintptr_t)p > 0x7fffffffffff) continue; void* v = *(void**)p; if (Mod(v, t, sizeof(t)) && !strstr(t, "dxgi")) Log("sclook: +%03x -> %p vtable %s", i * 8, p, t); for (int k = 0; k < 512; k++) for (int j = 0; j < g_qCount; j++) if (((void**)p)[k] == (void*)g_qs[j].q) Log("sclook: +%03x -> %p +%03x holds queue %d", i * 8, p, k * 8, j); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+    for (int i = 0; i < g_queues.count() && i < 32; i++) { Mod(*(void**)g_queues.slots[i].q, t, sizeof(t)); D3D12_COMMAND_QUEUE_DESC q = g_queues.slots[i].q->GetDesc(); Log("sclook: queue %d %p type %d priority %d flags %x, %ld lists, vtable %s", i, g_queues.slots[i].q, (int)q.Type, (int)q.Priority, (unsigned)q.Flags, (long)g_queues.slots[i].n, t); }
+    for (int i = 1; i < 400; i++) { void* p = nullptr; __try { p = ((void**)sc)[i]; if ((uintptr_t)p < 0x10000 || ((uintptr_t)p & 7) || (uintptr_t)p > 0x7fffffffffff) continue; void* v = *(void**)p; if (Mod(v, t, sizeof(t)) && !strstr(t, "dxgi")) Log("sclook: +%03x -> %p vtable %s", i * 8, p, t); for (int k = 0; k < 512; k++) for (int j = 0; j < g_queues.count(); j++) if (((void**)p)[k] == (void*)g_queues.slots[j].q) Log("sclook: +%03x -> %p +%03x holds queue %d", i * 8, p, k * 8, j); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
 }
 #include "blackwatch.inc"
 static HRESULT STDMETHODCALLTYPE PresentHook(IDXGISwapChain* sc, UINT sync, UINT flags) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); return g_origPresent(sc, sync, flags); }
 static HRESULT STDMETHODCALLTYPE Present1Hook(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp) { ArmAt(3); ScLook(sc); ShotMaybe(sc); BlackWatch(sc); return g_origPresent1(sc, sync, flags, pp); }
 
-static bool PatchSlot(void** slot, void* fn, void** saveOld) {
+static bool PatchSlot(void** slot, void* fn, void** saveOld, void* expected = nullptr) {
     DWORD old = 0;
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return false;
-    *saveOld = *slot; *slot = fn;
-    VirtualProtect(slot, sizeof(void*), old, &old);
-    return true;
+    if (!slot || !fn || !saveOld || !VirtualProtect(slot,sizeof(void*),PAGE_READWRITE,&old)) return false;
+    void* previous = *slot;
+    // Publish the original before a render thread can enter this callback.
+    // Leave a slot alone if another component changed it in the meantime.
+    bool changed = false;
+    if (previous && previous != fn && (!expected || previous == expected)) {
+        *saveOld = previous;
+        changed = InterlockedCompareExchangePointer(slot,fn,previous) == previous;
+    }
+    VirtualProtect(slot,sizeof(void*),old,&old);
+    return changed;
 }
 
 static void InstallShotHook() {
@@ -4754,19 +4558,24 @@ static void InstallShotHook() {
             }
         }
     }
+    if (!ok) {
+        // Roll back a partial installation while the probe is still alive.
+        void* tmp = nullptr;
+        if (g_slotPresent && g_origPresent)
+            PatchSlot(g_slotPresent,(void*)g_origPresent,&tmp,(void*)&PresentHook);
+        g_slotPresent = g_slotPresent1 = nullptr;
+    }
     if (sc) sc->Release(); if (fac) fac->Release(); if (q) q->Release(); if (dev) dev->Release(); if (hw) DestroyWindow(hw);
     Log("shot hook %s (Present %p, Present1 %p, ExecuteCommandLists %p)", ok ? "installed" : "NOT installed", (void*)g_origPresent, (void*)g_origPresent1, (void*)g_origExec);
-    if (!ok) { g_slotPresent = g_slotPresent1 = nullptr; }
 }
 
 static void RemoveShotHook() {
     g_shotLeft = 0;
-    DWORD old = 0; void* tmp = nullptr;
-    if (g_slotPresent && g_origPresent) PatchSlot(g_slotPresent, (void*)g_origPresent, &tmp);
-    if (g_slotPresent1 && g_origPresent1) PatchSlot(g_slotPresent1, (void*)g_origPresent1, &tmp);
-    if (g_slotExec && g_origExec) PatchSlot(g_slotExec, (void*)g_origExec, &tmp);
+    void* tmp = nullptr;
+    if (g_slotPresent && g_origPresent) PatchSlot(g_slotPresent, (void*)g_origPresent, &tmp, (void*)&PresentHook);
+    if (g_slotPresent1 && g_origPresent1) PatchSlot(g_slotPresent1, (void*)g_origPresent1, &tmp, (void*)&Present1Hook);
+    if (g_slotExec && g_origExec) PatchSlot(g_slotExec, (void*)g_origExec, &tmp, (void*)&ExecHook);
     g_slotExec = nullptr;
-    (void)old;
     g_slotPresent = g_slotPresent1 = nullptr;
     Sleep(200);                    // a frame that is already inside the hook gets out before the DLL goes
     ShotFree(); BwFree();
@@ -5147,20 +4956,33 @@ static void SettingsLoad() {
     g_autoPreload = ModSetting("Shifting", "AutoPreload", 1, 0, 1, ini);
     g_worldTrace = ModSetting("Combat", "TraceWorld", 0, 0, 1, ini);
     g_travelMode = ModSetting("Loading", "Mode", 0, 0, 2, ini);
-    if (g_travelMode == 1 && (g_keyTf == VK_F5 || g_keyNx == VK_F5)) {
+    g_timerAssist = ModSetting("Loading", "TimerAssist", 1, 0, 1, ini) != 0;
+    if (g_travelMode && (g_keyTf == VK_F5 || g_keyNx == VK_F5)) {
         Log("travel: F5 is used by a shift control, disabling the optional test");
-        g_travelMode = 0;
+        g_travelKey = 0;
+        if (g_travelMode == 1) g_travelMode = 0;
     }
     if (g_travelMode == 2)
-        Log("travel: automatic loading-screen assistance enabled. Watch for eligible loaders raised to normal.");
+        Log("travel: automatic loading-screen assistance enabled, timer check=%d, loader limit=%u",
+            (int)g_timerAssist,g_priority.capacity);
     CombatLoad(ini);
     ShiftLoad(ini);
-    Log("Combat v2.1 | Windows PC | load experiment %d | form preload %ld",g_travelMode,g_autoPreload);
+    Log("Combat v2.2 | Windows PC | load experiment %d | form preload %ld",g_travelMode,g_autoPreload);
     Log("settings: keys %s / %s, health %s (toughness %.1f, healing %.1f %% a second), cooldown %ld s, panel %ld, numbers %ld, bite %ld, scene %ld, arrival roar %ld, shake %ld, body stays %ld, reach %.0f %%, panel size %.0f %%",
         g_keyTfN, g_keyNxN, g_hpOn ? "on" : "off", g_hpArmor, g_hpRegen * 100.f, (long)g_shift.normal, (long)g_panelOn, (long)g_dmgOn, (long)g_thumb, (long)g_sceneOn, (long)g_roarOn, (long)g_shakeOn, (long)g_corpseOn, g_atkReach * 100.f, g_uiScale * 100.f);
 }
 #include "hang.inc"
-static DWORD WINAPI Worker(LPVOID) {
+static bool DevSignalled(HANDLE event) {
+    return kDevTools && event && WaitForSingleObject(event,0) == WAIT_OBJECT_0;
+}
+static DWORD WINAPI Worker(LPVOID module) {
+    // This worker starts after Windows releases the loader lock. Folder
+    // creation, rotating logs and file I/O must stay out of process attach.
+    InitializeCriticalSection(&g_cs);
+    PathsInit((HMODULE)module);
+    g_log = CreateFileA(kLogPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Log("==== Titan Shift %s Combat v2.2, attached to pid %lu ====", kVersion, GetCurrentProcessId());
     g_base = (uintptr_t)GetModuleHandleA(nullptr);
     SettingsLoad();
     if (!ReleaseGate()) return 0;              // released file only: right game, right version, only one copy, wait until the game has started
@@ -5170,6 +4992,7 @@ static DWORD WINAPI Worker(LPVOID) {
     g_veh = AddVectoredExceptionHandler(1, GuardVeh);
     Log("fault guard %s (skips the null read at exe+0x%llx, logs other access violations in the exe)",
         g_veh ? "installed" : "NOT installed", (unsigned long long)kGuardRva);
+    if (!g_veh) { Log("startup: guard unavailable, leaving Titan Shift inactive"); return 0; }
     // Wait (up to 2 min) until an older copy has put the game's code back; then take over.
     bool announced = false;
     for (int i = 0; i < 1200 && !HookSitesOriginal(); i++) {
@@ -5180,6 +5003,7 @@ static DWORD WINAPI Worker(LPVOID) {
         if (g_veh) { RemoveVectoredExceptionHandler(g_veh); g_veh = nullptr; }
         return 0;
     }
+    Log("startup: actor hook ready, installing game callbacks");
     InstallCameraHook();
     InstallPoolHook();
     InstallInputHook();
@@ -5197,7 +5021,11 @@ static DWORD WINAPI Worker(LPVOID) {
     HANDLE evScript = DevEvent("Local\\aot3titan_script");
     HANDLE evState  = DevEvent("Local\\aot3titan_state");
     HANDLE evTrans  = DevEvent("Local\\aot3titan_transform");
-    InstallShotHook(); g_panelThread = CreateThread(nullptr, 0, PanelThread, nullptr, 0, nullptr); g_watchThread = CreateThread(nullptr, 0, WatchThread, nullptr, 0, nullptr); 
+    Log("startup: game callbacks ready, setting up graphics");
+    InstallShotHook();
+    g_panelThread = CreateThread(nullptr, 0, PanelThread, nullptr, 0, nullptr);
+    g_watchThread = CreateThread(nullptr, 0, WatchThread, nullptr, 0, nullptr);
+    Log("startup: ready, HUD=%d watch=%d", (int)(g_panelThread != nullptr), (int)(g_watchThread != nullptr));
     // keep-alive (the game keeps running with its window in the background) is OFF by default; unattended tests switch it on with the script command "keepalive on"
 
     bool was6 = false, was7 = false, was8 = false, was9 = false, was10 = false, was11 = false;
@@ -5227,7 +5055,7 @@ static DWORD WINAPI Worker(LPVOID) {
             for (int i = 0; i < count; i++) if (kShifters[i].type == (g_shifterType ? g_shifterType : 741))
                 Card(kShifters[i].title, g_hintBuf, i, count, 2200);
         }
-        const bool shiftPressed = padShift || (f10 && !was10) || WaitForSingleObject(evTrans, 0) == WAIT_OBJECT_0;
+        const bool shiftPressed = padShift || (f10 && !was10) || DevSignalled(evTrans);
         if (g_sceneCut && g_transformed && !g_tfBusy) {
             const LONG why = InterlockedExchange(&g_sceneCut, 0);
             Log("transform: %s - changing back so the game can carry on", why == 1 ? "the screen went black (a scene or a respawn)" : "the game is loading or starting a scene");
@@ -5272,9 +5100,9 @@ static DWORD WINAPI Worker(LPVOID) {
             else if (GetTickCount() - deadSince > 1500) { deadSince = 0; TransformLost(lastPos[0], lastPos[1], lastPos[2]); }
         }
         if (GetTickCount() - lastAuto > 2000) { lastAuto = GetTickCount(); AutoPreloadTick(); }
-        if ((f9 && !was9) || WaitForSingleObject(evDrive, 0) == WAIT_OBJECT_0) { if (g_drive) DriveOff(); else DriveOn(); }
-        if (WaitForSingleObject(evScript, 0) == WAIT_OBJECT_0) StartScript();
-        if (WaitForSingleObject(evState, 0) == WAIT_OBJECT_0) LogState("event");
+        if ((f9 && !was9) || DevSignalled(evDrive)) { if (g_drive) DriveOff(); else DriveOn(); }
+        if (DevSignalled(evScript)) StartScript();
+        if (DevSignalled(evState)) LogState("event");
         TickScript(); HitLog(); CombatFlush(); FeetFlush();
         BerserkTick();
         if (g_drive && GetTickCount() - lastStatus > 3000) {
@@ -5301,13 +5129,13 @@ static DWORD WINAPI Worker(LPVOID) {
             }
         }
         if (f7 && !was7) Bring(false);
-        if ((f8 && !was8) || WaitForSingleObject(evFollow, 0) == WAIT_OBJECT_0) ToggleFollow();
-        if ((f6 && !was6) || WaitForSingleObject(evReport, 0) == WAIT_OBJECT_0) Report();
-        if (WaitForSingleObject(evTest, 0) == WAIT_OBJECT_0) Bring(true);
-        if (WaitForSingleObject(evSpawn, 0) == WAIT_OBJECT_0) SpawnTest();
-        if (WaitForSingleObject(evPre, 0) == WAIT_OBJECT_0) PreloadTest();
-        if (WaitForSingleObject(evAPre, 0) == WAIT_OBJECT_0) AsyncPreloadTest();
-        if (WaitForSingleObject(evUnhook, 0) == WAIT_OBJECT_0) { g_recovery.cancel(true); break; }
+        if ((f8 && !was8) || DevSignalled(evFollow)) ToggleFollow();
+        if ((f6 && !was6) || DevSignalled(evReport)) Report();
+        if (DevSignalled(evTest)) Bring(true);
+        if (DevSignalled(evSpawn)) SpawnTest();
+        if (DevSignalled(evPre)) PreloadTest();
+        if (DevSignalled(evAPre)) AsyncPreloadTest();
+        if (DevSignalled(evUnhook)) { g_recovery.cancel(true); break; }
         if (InterlockedExchange(&g_followLost, 0)) Log("follow: that Titan is gone, camera back on your Scout");
         was6 = f6; was7 = f7; was8 = f8; was9 = f9; was10 = f10; was11 = f11;
         Sleep(30);
@@ -5333,13 +5161,8 @@ extern "C" __declspec(dllexport) uint32_t Aot3TitanTag() { return 0x414F5433u; }
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
-        InitializeCriticalSection(&g_cs);
-        PathsInit(hModule);
-        g_log = CreateFileA(kLogPath, FILE_APPEND_DATA,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        Log("==== Titan Shift %s Combat v2.1, attached to pid %lu ====", kVersion, GetCurrentProcessId());
-        CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
+        HANDLE worker = CreateThread(nullptr,0,Worker,hModule,0,nullptr);
+        if (worker) CloseHandle(worker);
     }
     else if (reason == DLL_PROCESS_DETACH && g_markDue && !g_tfBusy) DeleteFileA(DataPath("TitanShift.transforming"));      // closed in the ordinary way right after a transformation
     return TRUE;

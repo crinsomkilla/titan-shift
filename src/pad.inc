@@ -2,7 +2,7 @@
 // DirectInput and a mapping function per product id. FUN_140bb2f20 reads one controller; the hook takes a copy right behind it and, while the player is a Titan, blanks what would move the Scout.
 // Object: +0x10 DirectInput device (0 = XInput), +0x28 product id (low word 054c = Sony), +0x15c connected, sticks (int, -128..127, up = negative): +0x160 left x, +0x164 left y, +0x168 right x, +0x174 right y,
 // bytes from +0x190: X/square, Y/triangle, A/cross, B/circle, LB, RB, LT, RT, L3, R3, back, start; +0x1a5: up, right, down, left. +0x288 XInput slot, +0x28c / +0x28e motor speeds, +0x2a0 mapping function.
-#include "padinput.h"
+#include "moveinput.h"
 struct PadIn { float lx, ly; uint32_t b; int fam; };        // fam 1 Xbox, 2 PlayStation
 static PadInput g_padInput;
 static PadIn g_pad = {}; static void* volatile g_padOf = nullptr; static volatile LONG g_padEdge = 0, g_padUi = 0, g_padOn = 1, g_padSim = 0, g_padPolls = 0, g_padShut = 0;      // g_padUi: family of the last used device, 0 = keyboard
@@ -13,16 +13,6 @@ static uint32_t PadDown() { return !g_tfBusy && PadEnabled() ? g_padInput.button
 static bool PadConsumeShift() {
     const bool enabled = !g_tfBusy && !g_sceneCut && PadEnabled();
     return g_padInput.consume(GetTickCount(), enabled);
-}
-static uint32_t PadOf(int vk) {                                       // which button does the job of this key while he is a Titan
-    switch (vk) { case VK_LBUTTON: return PB_X; case VK_RBUTTON: return PB_Y; case 'Q': return PB_LB; case 'E': return PB_RB; case 'R': return PB_B; case 'F': return PB_RT; case 'C': return PB_DOWN; case 'X': return PB_UP; case VK_SPACE: return PB_A; case '1': return PB_LEFT; case '2': return PB_RIGHT;
-        case '3': return PB_LT | PB_X; case '4': return PB_LT | PB_Y; case '5': return PB_LT | PB_B; case '6': return PB_LT | PB_LB; case '7': return PB_LT | PB_RB; case '8': return PB_LT | PB_RT; case '9': return PB_LT | PB_UP; case '0': return PB_LT | PB_DOWN; } return 0;
-}
-static bool PadHit(uint32_t pad, int vk) { const uint32_t m = PadOf(vk); return m && ((m & PB_LT) ? (pad & m) == m : (pad & m) && !(pad & PB_LT)); }      // left trigger held: the second set of moves
-static const char* PadName(uint32_t b, int fam) {                     // \1 .. \4: square, triangle, circle, cross (drawn as shapes)
-    const bool ps = fam == 2;
-    switch (b) { case PB_X: return ps ? "\1" : "X"; case PB_Y: return ps ? "\2" : "Y"; case PB_B: return ps ? "\3" : "B"; case PB_A: return ps ? "\4" : "A"; case PB_LB: return ps ? "L1" : "LB"; case PB_RB: return ps ? "R1" : "RB"; case PB_LT: return ps ? "L2" : "LT"; case PB_RT: return ps ? "R2" : "RT"; case PB_UP: return "D-UP"; case PB_DOWN: return "D-DOWN"; case PB_LEFT: return "D-LEFT"; case PB_RIGHT: return "D-RIGHT"; }
-    if ((b & PB_LT) && (b & ~PB_LT)) { static char t[24][12]; static int k = 0; k = (k + 1) % 24; _snprintf_s(t[k], sizeof(t[k]), _TRUNCATE, "%s+%s", ps ? "L2" : "LT", PadName(b & ~PB_LT, fam)); return t[k]; } return "?";
 }
 // The reader the game really uses (NOTES 50): a class with its vtable at exe+0x3bfa948, slot 1 = update (FUN_14028cb30). +0x128 kind: 0 XInput, 1 DirectInput (PlayStation), 2 Steam Input; +0x360 connected; sticks (int, -128..127,
 // up = negative) +0x248 +0x24c left, +0x250 +0x25c right, worked out again as floats at +0x3e8.. and +0x408..; 16 button bytes at +0x278, how long each has been held / let go at +0x368 and one update earlier at +0x3a8.

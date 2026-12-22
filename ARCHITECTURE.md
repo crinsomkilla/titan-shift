@@ -34,10 +34,13 @@ Titan as a real game character and drives it with the game's controller, motion,
 | `scout.inc`, `visibility.inc` | Health, earned regeneration and visibility of the parked Scout |
 | `recovery.inc` | Returning the Scout to the original team, reusing the hit filter for short exit protection and checking the original actor on each game update |
 | `world.inc` | Shared animation bank detection and optional counts of active enemies |
-| `combat.h`, `contact.h`, `combat.inc` | Move power, measured contact, part damage, nape rules and angle feedback |
+| `moveinput.h`, `attacks.inc` | Key and controller bindings, queued attacks, clip selection and move captions |
+| `attackstate.inc`, `attackplay.inc`, `hits.inc` | Per-form attack timings, transitions and controller feedback |
+| `combat.h`, `contact.h`, `combat.inc`, `strikegroup.inc` | Move power, limb and torso sweeps, part damage, one-target assistance, nape rules and angle feedback |
 | `resilience.h`, `reaction.inc` | Stagger, player resistance, ordinary enemy injuries and pursuit |
 | `endurance.h`, `endurance.inc` | Gameplay clock, charges, cooldowns, settings migration and HUD snapshot |
-| `travel.h`, `travel.inc` | Optional Windows loader scheduling trial and comparison timings |
+| `queuewatch.h` | Bounded graphics queue registration and submission counts |
+| `travel.h`, `travel.inc`, `travelworker.inc` | Loading signals, scoped Windows scheduling and timer requests, F5 comparisons |
 | `fx.inc` | Name card and move list |
 | `blackwatch.inc` | Changes back if a cutscene or mission change leaves the screen black |
 | `hang.inc` | Records where the game froze; falls back to a plain transformation |
@@ -55,10 +58,10 @@ The GitHub ZIP uses the `.gitattributes` export list. Players build `TitanShift.
 
 ## Test programs (outside the game)
 
-The combat branch has ten standalone C++14 tests. From a Visual Studio x64 Developer PowerShell in the repository root, compile each with assertions enabled. The command below writes executables to your temporary directory.
+The combat branch has fourteen standalone C++14 tests. From a Visual Studio x64 Developer PowerShell in the repository root, compile each with assertions enabled. The command below writes executables to your temporary directory.
 
 ```powershell
-foreach ($name in 'combat','contact','endurance','resilience','padinput','transfer','travel','bridge','loader','handoff') {
+foreach ($name in 'combat','contact','endurance','resilience','padinput','moveinput','attackplay','transfer','travel','travelworker','queuewatch','bridge','loader','handoff') {
     $dest = Join-Path $env:TEMP "titan-shift-$name"
     cl.exe /nologo /EHsc /std:c++14 /W3 "test\$name.cpp" "/Fo$dest.obj" "/Fe$dest.exe"
     if ($LASTEXITCODE -ne 0) { throw "Build failed for $name" }
@@ -67,7 +70,7 @@ foreach ($name in 'combat','contact','endurance','resilience','padinput','transf
 }
 ```
 
-The bridge, loader and handoff tests use synthetic actors, game clocks and API stand-ins. They exercise the same included source as the mod. They cannot establish the behavior of a particular game build, the presence of a mission event or a real improvement in load times.
+The attack, travel, bridge, loader and handoff tests use synthetic actors, animation nodes, clocks and API stand-ins. They exercise the same included source as the mod. The queue test also stresses concurrent registration from 16 threads. These tests cannot establish the behavior of a particular game build, the presence of a mission event or a real improvement in load times.
 
 ### Other development utilities
 

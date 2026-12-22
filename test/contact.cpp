@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
+#include <random>
 using namespace Combat;
 
 static const Point ahead = {0,0,1}, behind = {0,0,-800};
@@ -48,6 +49,79 @@ static void bodyHits() {
     assert(strike(across(870,0)).zone == Torso);
     assert(!strike(path({0,1000,-1000},{0,1000,-900})).measured);
     assert(!strike(path({140,0,0},{140,0,0})).measured);
+    assert(strike(path({0,520,-300},{0,520,300}),Low).measured);
+    assert(strike(path({0,1080,-300},{0,1080,300})).zone == Torso);
+    assert(strike(path({0,1550,0},{0,1220,0}),Down).zone == Head);
+    assert(strike({},Upper,Shot).zone == Torso && strike({},Upper,Throw).zone == Torso);
+}
+
+static void capsules() {
+    Point on;
+    assert(SegmentGap2({0,0,0},{500,0,0},{100,-600,0},{400,600,0},on) < .01f);
+    assert(Length2(on-Point{250,0,0}) < .01f);
+    assert(SegmentGap2({0,0,0},{10,0,0},{2,2,0},{7,2,0},on) == 4);
+    assert(SegmentGap2({0,0,0},{},{2,3,0},{2,3,0},on) == 13);
+    assert(SegmentGap2({},{},{1,-1,0},{1,1,0},on) == 1);
+    // Compare the continuous solution with dense samples, independent
+    // of which segment is the limb and which is the strike.
+    std::mt19937 rng(81);
+    std::uniform_real_distribution<float> dist(-400.f,400.f);
+    auto point = [&]() -> Point { return {dist(rng),dist(rng),dist(rng)}; };
+    for (int i=0; i<5000; ++i) {
+        const Point a = point(), b = point(), p = point(), q = point();
+        Point reverse;
+        const float d = SegmentGap2(a,b,p,q,on);
+        const float r = SegmentGap2(p,q,a,b,reverse);
+        assert(std::isfinite(d) && d >= 0.f && std::fabs(d-r) < 0.6f);
+        for (int j=0; j<=80; ++j) {
+            const Point test = a+(b-a)*(j/80.f);
+            assert(d <= Length2(test-Closest(p,q,test)) + 0.6f);
+        }
+    }
+}
+
+static void assistance() {
+    Sweep missing = {};
+    missing.inWindow = true;
+    auto score = [&](Point p) { return AssistScore(missing,true,p,ahead,1600); };
+    assert(AssistScore(missing,false,{0,0,900},ahead,1600) < 0.f);
+    assert(score({0,0,900}) > 0.f && score({0,0,800}) < score({140,0,800}));
+    assert(score({0,0,-10}) < 0 && score({0,0,1300}) < 0 && score({200,0,150}) < 0);
+    assert(score({0,700,800}) < 0 && score({350,0,900}) < 0);
+    missing.observed = true;
+    assert(score({0,0,800}) < 0);
+    assert(AssistScore(across(1599,1200),true,{0,0,800},ahead,1600) < 0.f);
+    assert(FlightPath(Shot,{0,0,12000},ahead,30000));
+    assert(!FlightPath(Shot,{650,0,12000},ahead,30000));
+    assert(!FlightPath(Throw,{650,0,12000},ahead,30000));
+    assert(FlightPath(Volley,{650,0,12000},ahead,30000));
+    assert(!FlightPath(Shot,{0,0,-25},ahead,30000));
+    assert(!FlightPath(Shot,{0,0,12000},ahead,4000));
+    assert(WeaponExtension(3112274798u,0) == 0.f && WeaponExtension(3112274798u,2) == 450.f);
+    Sweep weapon = path({-25,900,-550},{25,900,-550});
+    assert(!strike(weapon).measured && !strike(weapon).weapon);
+    weapon.extension = WeaponExtension(1368696913u,1);
+    const Contact reach = strike(weapon);
+    assert(reach.weapon && !reach.measured && !reach.nape);
+    weapon.from[0].y = weapon.to[0].y = 1245.f;
+    assert(!strike(weapon).nape);
+}
+
+static void relativeMotion() {
+    BodyPoints old = enemy;
+    old.root.x = old.crown.x = -300;
+    const auto swing = path({-210,1245,-105},{-180,1245,-105});
+    auto moving = [&](const BodyPoints& start, Sweep s) {
+        return Locate(enemy,s,behind,ahead,1700,Melee,Upper,2,false,Movement(start,enemy));
+    };
+    assert(!strike(swing).nape && moving(old,swing).nape);
+    Sweep clipped = swing;
+    clipped.lo = .8f;
+    assert(!moving(old,clipped).nape);
+    old.forward = {0,0,-1};
+    assert(!moving(old,across(1245,-105)).nape);
+    old.root.x = -4000;
+    assert(!moving(old,across(1245,-105)).nape);
 }
 
 static void neckHits() {
@@ -127,9 +201,41 @@ static void timing() {
     LimbFrame end = sample(1.1f,100);
     end.root.x = 200;
     assert(!strike(clip(sample(1.f,-100),end)).nape); // moving only with the body
+    assert(ClipSwing(sample(1.f,-100),end,1.f,1.2f,true).moving());
     end.valid[0] = false;
     end.root.x = 0;
     assert(!strike(clip(sample(1.f,-100),end)).nape);
+    assert(ProbeAt(Melee,.8f,.91f,1,1.2f,false,false)); // pre-roll
+    assert(!ProbeAt(Area,.8f,.91f,1,1.2f,false,false));
+    assert(ProbeAt(Area,.91f,1.1f,1,1.2f,false,false));
+    assert(!ProbeAt(Area,1.21f,1.24f,1,1.2f,false,false));
+    assert(!ProbeAt(Area,1.19f,1.24f,1,1.2f,false,false));
+    assert(ProbeAt(Area,.97f,1.11f,1,1.08f,false,true));
+    assert(!ProbeAt(Throw,1.f,1.05f,1,1.2f,false,false));
+    assert(ProbeAt(Shot,.98f,1.14f,1,1.08f,false,true)); // whole window in one frame
+    assert(!ProbeAt(Shot,.4f,1.14f,1,1.08f,false,true)); // stale sample
+    assert(!ProbeAt(Melee,.4f,.7f,.8f,.2f,false,true)); // already cancelled
+
+    Windows spans;
+    spans.add(1.6f,1.85f);
+    spans.add(1.f,1.1f);
+    spans.add(1.05f,1.2f);
+    assert(spans.count == 2);
+    auto portion = [&](float start, float end) {
+        return ClipSwing(sample(start,-300),sample(end,300),1.f,1.85f,false,&spans);
+    };
+    assert(strike(portion(1.01f,1.18f)).nape);
+    assert(!portion(1.31f,1.48f).inWindow);
+    assert(!strike(portion(1.15f,1.42f)).nape); // the middle of the path is in the gap
+    assert(strike(portion(1.68f,1.81f)).nape);
+    spans.add(1.15f,1.7f);
+    assert(spans.count == 1 && strike(portion(1.31f,1.48f)).nape);
+
+    MissTrace trace;
+    Locate(enemy,across(1245,-560),behind,ahead,1700,Melee,Upper,2,false,{},&trace);
+    assert(trace.gap > 100.f && trace.neck > 450.f);
+    Locate(enemy,across(1245,-105),behind,ahead,1700,Melee,Upper,2,false,{},&trace);
+    assert(trace.gap == 0.f && trace.neck == 0.f);
 }
 
 static void exposedEnemy() {
@@ -161,6 +267,9 @@ static void exposedEnemy() {
 int main() {
     moveSelection();
     bodyHits();
+    capsules();
+    assistance();
+    relativeMotion();
     neckHits();
     timing();
     exposedEnemy();
