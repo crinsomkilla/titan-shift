@@ -7,17 +7,12 @@ Already playing v2? You can [turn on the loading-screen experiment](#test-missio
 ## Update your working copy
 
 1. Close the game. Back up your save, the working Titan Shift `dinput8.dll` and the `TitanShift` folder somewhere outside the game folder.
-2. Extract the [combat branch source ZIP](https://github.com/crinsomkilla/titan-shift/archive/refs/heads/combat-overhaul.zip) to a new folder. Open the folder that contains `release.ps1`, right-click empty space and choose **Open in Terminal**.
-3. Run this command with Visual Studio 2022 Build Tools and **Desktop development with C++** installed.
-
-```powershell
-powershell -ExecutionPolicy Bypass -File release.ps1
-```
-
-4. Wait for `built release\dinput8.dll`. Copy that file beside `AOT3.exe`, replacing only your previous Titan Shift DLL. Keep your existing `TitanShift\pace.bin` and settings. For a first install, create `TitanShift` there and copy the included `pace.bin` into it. If you use a mod loader with `TitanShift.asi`, keep your loader and replace only that plugin. Use one copy of Titan Shift.
+2. Extract the [player source ZIP](https://github.com/crinsomkilla/titan-shift/archive/refs/heads/combat-overhaul.zip) into a **new empty folder**. Do not merge it with an older download. Keep any flagged files quarantined.
+3. In Visual Studio Community, open `TitanShift.vcxproj` with **File → Open → Project/Solution**. Select **Release** and **x64**, then press **Ctrl+Shift+B**. The [build instructions](README.md#build-on-windows) include an option for Build Tools users. No PowerShell scripts are needed.
+4. After a successful build, copy `release\dinput8.dll` from the extracted folder beside `AOT3.exe`, replacing only your previous Titan Shift DLL. Keep your existing `TitanShift\pace.bin` and settings. For a first install, create `TitanShift` there and copy the included `pace.bin` into it. If you use a mod loader with `TitanShift.asi`, keep your loader and replace only that plugin. Use one copy of Titan Shift.
 5. Check the DLL's **Properties → Details** for `Combat v2.1` or file version `1.1.4.3`. The first launch adds new settings to `TitanShift\TitanShift.ini`. If the game directory is read-only, check `%LOCALAPPDATA%\TitanShift`.
 
-To roll back, close the game and restore the previous DLL and settings together. The [previous v2 source](https://github.com/crinsomkilla/titan-shift/archive/ca1a9546c43f5441636eb086ba17eb0ec2653100.zip) is available separately.
+To roll back, close the game and restore the previous DLL and settings together.
 
 ## Try a moving shift
 
@@ -150,4 +145,4 @@ If circling takes too long, try `NapeSeconds=6`. Optional `StunTypes` and `BossT
 
 For a missed finish, set `TraceHits=1`, repeat one fight and check `combat:` lines for the move, part, neck distance, rear angle and finish. A negative `neckCm` means there was no usable neck measurement on that sample. For a failed transformation, check `form load:`, `shift:` and `drive:`. Record the mission, form and what you saw. Turn traces back off afterward. Share only relevant lines from `TitanShift\TitanShift.log` with names and personal paths removed.
 
-See the [architecture and tests](ARCHITECTURE.md) and [upstream known issues](KNOWN_ISSUES.md).
+See the [architecture and tests](https://github.com/crinsomkilla/titan-shift/blob/combat-overhaul/ARCHITECTURE.md) and [upstream known issues](KNOWN_ISSUES.md).

@@ -49,6 +49,10 @@ Search for `// ----` to jump between them: camera, the ears (sound listener), HU
 hooking, gates, kill credit, fault guard, virtual controller, attacks, locomotion, models, jumping, frame step,
 transformation, panel, test script, screenshots, worker, settings.
 
+## Player source package
+
+The GitHub ZIP uses the `.gitattributes` export list. Players build `TitanShift.vcxproj` with the installed Visual C++ toolset. The project compiles the same C++ source and resources as the release build, with no custom build events. Developer tools and tests stay in the checkout. After changing the package, compare the exported ZIP with the matching checkout using `python test/player_zip.py <source.zip>`. This check also works with a GitHub archive of that revision.
+
 ## Test programs (outside the game)
 
 The combat branch has ten standalone C++14 tests. From a Visual Studio x64 Developer PowerShell in the repository root, compile each with assertions enabled. The command below writes executables to your temporary directory.

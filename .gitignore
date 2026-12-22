@@ -22,3 +22,8 @@ spawn.txt
 scan.txt
 scan_out.txt
 __pycache__/
+
+# Visual Studio per-user files
+.vs/
+*.vcxproj.user
+*.suo

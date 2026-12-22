@@ -2,3 +2,19 @@
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 *.bin binary
+
+# Source archives are for players. Only ship the release project, its inputs
+# and player guides. The developer tools and tests remain in Git checkouts.
+* export-ignore
+/src -export-ignore
+/src/*.h -export-ignore
+/src/*.inc -export-ignore
+/src/dllmain.cpp -export-ignore
+/src/version.rc -export-ignore
+/src/vfx.hlsl -export-ignore
+/TitanShift.vcxproj -export-ignore
+/pace.bin -export-ignore
+/LICENSE -export-ignore
+/README.md -export-ignore
+/COMBAT.md -export-ignore
+/KNOWN_ISSUES.md -export-ignore

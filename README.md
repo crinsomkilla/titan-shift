@@ -3,7 +3,7 @@
 A mod for A.O.T. 3 / Attack on Titan 3 that lets you transform into the Titan shifters, with their own moves,
 animations, camera scene and lightning. It is now open source.
 
-**[Download the combat branch source](https://github.com/crinsomkilla/titan-shift/archive/refs/heads/combat-overhaul.zip)** · **[Install, playtest and roll back](COMBAT.md)**
+**[Download the player source ZIP](https://github.com/crinsomkilla/titan-shift/archive/refs/heads/combat-overhaul.zip)** · **[Install, playtest and roll back](COMBAT.md)**
 
 Use **LS + RS + LB + RB** together on an Xbox controller connected to your PC. F10 also works.
 Combat v2.1 keeps moving shifts, 90 seconds of active time, distinct attacks and rear nape contact.
@@ -17,45 +17,25 @@ See [how to check whether it helps](COMBAT.md#test-mission-and-fast-travel-loadi
 **Upstream release**
 https://www.nexusmods.com/attackontitan3/mods/24
 
-## Change it yourself
+## Build on Windows
 
-Make every change you could ever want. If something bothers you, tell your AI coding assistant what the problem is,
-let it fix it, try it in your game, and send the fix back. When it is approved, everyone gets it in the next release.
+1. Extract the player ZIP into a **new empty folder**. Keep the game closed. The ZIP contains the source, Visual Studio project, tuning data, documentation and licence. No PowerShell script, injector or prebuilt DLL is needed.
+2. Open **Visual Studio Community** with **Desktop development with C++** installed. Choose **File → Open → Project/Solution** and select `TitanShift.vcxproj`.
+3. Choose **Release** and **x64**, then **Build → Build Solution** (Ctrl+Shift+B). Look for `release\dinput8.dll` in the extracted folder.
 
-1. Press **Fork** at the top of this page (this makes your own copy).
-2. Open your copy in an AI coding tool, for example Claude Code. The file [AGENTS.md](AGENTS.md) tells it how the
-   project works.
-3. Say what is wrong or what you want. For example: *"The Armored Titan's punch reaches too far."*
-4. Build it and try it in your game.
-5. Open a **pull request**. The maintainer looks at it and approves it, asks for changes or says no.
+If you have only the [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/), open **Developer Command Prompt for VS** in the extracted folder and run `msbuild TitanShift.vcxproj /p:Configuration=Release /p:Platform=x64`.
 
-You can't code and don't want to? Open an **Issue** and describe the problem. Someone else can pick it up.
-What is already known to be broken: [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
-
-## Build
-
-You need:
-- Windows, and your own copy of the game (no game files are included here)
-- [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) (free) with
-  **Desktop development with C++**
-
-```powershell
-powershell -ExecutionPolicy Bypass -File release.ps1
-```
-
-This makes `release\dinput8.dll`. To try it: close the game, put `dinput8.dll` next to `AOT3.exe`, make a folder
-`TitanShift` next to it and copy `pace.bin` into that folder. Then start the game.
-
-**Back up your save first.** If you already have a `dinput8.dll` there from another mod, do not overwrite it: rename
-the new file to `TitanShift.asi` and use a mod loader.
-
-For quicker work without restarting the game, see "Development build" in [AGENTS.md](AGENTS.md).
+Back up the working mod and your save first. Follow the [installation steps](COMBAT.md#update-your-working-copy) to keep your settings and avoid overwriting a different mod loader.
 
 ## Stay safe
 
-- Download finished builds only from the Nexus page above. A DLL can do anything on your PC, so don't run one that
-  someone else sends you. Build it yourself from code you can read.
-- Single player only. Do not use it online.
+- Leave antivirus protection enabled. If anything is blocked, keep it quarantined. Check the exact file and detection in **Windows Security → Virus & threat protection → Protection history**.
+- Older full repository ZIPs included the development-only `inject.ps1` script. It can trigger a security alert. This player ZIP omits all scripts, including that tool. The released mod still modifies the running game in memory.
+- Use only in single player. This is an unofficial mod. Review the source before building and avoid running DLLs from untrusted sources.
+
+## For contributors
+
+GitHub source archives for this branch are player packages. The repository retains the testing and development tools separately. See the [contributor notes](https://github.com/crinsomkilla/titan-shift/blob/combat-overhaul/CONTRIBUTING.md) and [known issues](KNOWN_ISSUES.md).
 
 ## Licence and credits
 
